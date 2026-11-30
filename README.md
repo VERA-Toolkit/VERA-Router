@@ -63,9 +63,32 @@ VERA_ROUTER_PG_DSN='postgres://user@127.0.0.1:5433/vera_dev?sslmode=disable' \
 The DSN is read from `VERA_ROUTER_PG_DSN`; it is never hard-coded in product
 code.
 
+## Chat Completions codec
+
+`internal/deepseek` encodes and decodes DeepSeek Chat Completions requests,
+responses, and Server-Sent Events streams. It is an internal codec only: it
+does no HTTP I/O, reads no credentials, and exposes no path that could send a
+request to a provider.
+
+- `EncodeRequest` emits only the fields declared on the request type, so
+  fields outside the verified whitelist are never sent.
+- `DecodeResponse` decodes a non-streaming response. Unknown JSON fields are
+  ignored for forward compatibility; unknown completion-semantic enum values
+  (such as an unrecognized finish reason) are rejected, never reported as
+  success.
+- `DecodeStream` assembles an SSE stream into one response. Tool-call argument
+  fragments are concatenated by index without being parsed or executed, so a
+  partial fragment never becomes a completed call. A finished stream with no
+  usage (`usage=null`), a stream truncated before `[DONE]`, and an explicit
+  provider error are reported as three distinguishable outcomes.
+
+The base URL, model identifier, and provider-specific request fields appear in
+one adaptation point (`internal/deepseek/provider.go`) and nowhere else.
+
 ## Package layout
 
 - `cmd/vera-router-maintain/`: explicit schema maintenance and readiness check.
+- `internal/deepseek/`: Chat Completions request/response/SSE codec.
 - `internal/pgstore/`: PostgreSQL pool ownership, format conversion,
   compatibility matrix, migration, and startup check.
 

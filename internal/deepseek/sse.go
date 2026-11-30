@@ -1,0 +1,323 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package deepseek
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+)
+
+// MaxStreamLineBytes bounds a single SSE line; longer lines are rejected.
+const MaxStreamLineBytes = 1 << 20
+
+// StreamStatus classifies the terminal outcome of a decoded stream. Completed
+// with Response.Usage == nil means the stream finished but reported no usage
+// (usage=null); Truncated means it ended without [DONE]; Failed means a
+// provider error event or a local decode failure.
+type StreamStatus int
+
+const (
+	StreamCompleted StreamStatus = iota
+	StreamTruncated
+	StreamFailed
+)
+
+// StreamResult is the outcome of DecodeStream. Response is authoritative only
+// when Status is StreamCompleted.
+type StreamResult struct {
+	Status   StreamStatus
+	Response *Response
+	Err      error
+}
+
+// DecodeStream reads an SSE stream of Chat Completions chunks and assembles
+// them into one Response. Argument fragments are concatenated by tool call
+// index without being parsed or executed; a partial JSON fragment never
+// becomes a completed call.
+func DecodeStream(r io.Reader) *StreamResult {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 64*1024), MaxStreamLineBytes)
+	a := newAssembler()
+	var data []string
+
+	flush := func() error {
+		if len(data) == 0 {
+			return nil
+		}
+		payload := strings.Join(data, "\n")
+		data = nil
+		return a.feed(payload)
+	}
+
+	for sc.Scan() {
+		line := sc.Text()
+		switch {
+		case line == "":
+			if err := flush(); err != nil {
+				return a.fail(err)
+			}
+		case strings.HasPrefix(line, ":"):
+			// SSE comment.
+		case strings.HasPrefix(line, "data:"):
+			v := strings.TrimPrefix(line, "data:")
+			v = strings.TrimPrefix(v, " ")
+			data = append(data, v)
+		case hasSSEField(line):
+			// Recognized SSE field without chat payload.
+		default:
+			return a.fail(fmt.Errorf("%w: malformed SSE line", ErrMalformed))
+		}
+	}
+	if err := sc.Err(); err != nil {
+		if errors.Is(err, bufio.ErrTooLong) {
+			return a.fail(fmt.Errorf("%w: SSE line exceeds %d bytes", ErrMalformed, MaxStreamLineBytes))
+		}
+		return a.fail(fmt.Errorf("%w: read stream: %v", ErrMalformed, err))
+	}
+	if err := flush(); err != nil {
+		return a.fail(err)
+	}
+	return a.result()
+}
+
+func hasSSEField(line string) bool {
+	for _, f := range []string{"event:", "id:", "retry:"} {
+		if strings.HasPrefix(line, f) {
+			return true
+		}
+	}
+	return false
+}
+
+type assembler struct {
+	id      string
+	created int64
+	model   string
+	choices []*choiceBuilder
+	usage   *Usage
+	done    bool
+	failed  error
+}
+
+type choiceBuilder struct {
+	index        int
+	role         string
+	content      strings.Builder
+	tools        []*toolCallBuilder
+	finishReason string
+	touched      bool
+}
+
+type toolCallBuilder struct {
+	index   int
+	id      string
+	typ     string
+	name    string
+	args    strings.Builder
+	touched bool
+}
+
+func newAssembler() *assembler { return &assembler{} }
+
+func (a *assembler) fail(err error) *StreamResult {
+	a.failed = err
+	return a.result()
+}
+
+func (a *assembler) result() *StreamResult {
+	res := &StreamResult{Response: a.build()}
+	switch {
+	case a.failed != nil:
+		res.Status = StreamFailed
+		res.Err = a.failed
+	case a.done:
+		res.Status = StreamCompleted
+	default:
+		res.Status = StreamTruncated
+		res.Err = ErrTruncated
+	}
+	return res
+}
+
+func (a *assembler) feed(payload string) error {
+	if a.done {
+		return fmt.Errorf("%w: data after [DONE]", ErrMalformed)
+	}
+	if payload == "[DONE]" {
+		a.done = true
+		return nil
+	}
+	if err := providerError([]byte(payload)); err != nil {
+		return err
+	}
+	var ch streamChunk
+	if err := unmarshal([]byte(payload), &ch); err != nil {
+		return err
+	}
+	if ch.Object != ObjectCompletionChunk {
+		return fmt.Errorf("%w: object %q", ErrUnsupported, ch.Object)
+	}
+	return a.merge(&ch)
+}
+
+func (a *assembler) merge(ch *streamChunk) error {
+	if a.id == "" {
+		a.id = ch.ID
+	}
+	if a.model == "" {
+		a.model = ch.Model
+	}
+	if a.created == 0 {
+		a.created = ch.Created
+	}
+	if ch.Usage != nil {
+		a.usage = ch.Usage
+	}
+	for _, cc := range ch.Choices {
+		cb, err := a.choice(cc.Index)
+		if err != nil {
+			return err
+		}
+		if cc.FinishReason != nil && !validFinishReason(*cc.FinishReason) {
+			return fmt.Errorf("%w: finish_reason %q", ErrUnsupported, *cc.FinishReason)
+		}
+		if cc.Delta.Role != "" && cc.Delta.Role != RoleAssistant {
+			return fmt.Errorf("%w: delta role %q", ErrUnsupported, cc.Delta.Role)
+		}
+		cb.touched = true
+		if err := mergeField(&cb.role, cc.Delta.Role, "choice role"); err != nil {
+			return err
+		}
+		cb.content.WriteString(cc.Delta.Content)
+		for _, tc := range cc.Delta.ToolCalls {
+			if err := cb.mergeToolCall(tc); err != nil {
+				return err
+			}
+		}
+		if cc.FinishReason != nil {
+			if err := mergeField(&cb.finishReason, *cc.FinishReason, "finish_reason"); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// mergeField sets dst from val once; a later different value is malformed.
+func mergeField(dst *string, val, what string) error {
+	if val == "" {
+		return nil
+	}
+	if *dst == "" {
+		*dst = val
+		return nil
+	}
+	if *dst != val {
+		return fmt.Errorf("%w: %s changed mid-stream", ErrMalformed, what)
+	}
+	return nil
+}
+
+func (a *assembler) choice(idx int) (*choiceBuilder, error) {
+	if idx < 0 {
+		return nil, fmt.Errorf("%w: negative choice index", ErrMalformed)
+	}
+	for len(a.choices) <= idx {
+		a.choices = append(a.choices, &choiceBuilder{index: len(a.choices)})
+	}
+	return a.choices[idx], nil
+}
+
+func (cb *choiceBuilder) mergeToolCall(tc streamToolCall) error {
+	if tc.Index < 0 {
+		return fmt.Errorf("%w: negative tool call index", ErrMalformed)
+	}
+	if tc.Type != "" && tc.Type != ToolTypeFunction {
+		return fmt.Errorf("%w: tool call type %q", ErrUnsupported, tc.Type)
+	}
+	for len(cb.tools) <= tc.Index {
+		cb.tools = append(cb.tools, &toolCallBuilder{index: len(cb.tools)})
+	}
+	tb := cb.tools[tc.Index]
+	tb.touched = true
+	if err := mergeField(&tb.id, tc.ID, "tool call id"); err != nil {
+		return err
+	}
+	if err := mergeField(&tb.typ, tc.Type, "tool call type"); err != nil {
+		return err
+	}
+	if err := mergeField(&tb.name, tc.Function.Name, "tool call name"); err != nil {
+		return err
+	}
+	tb.args.WriteString(tc.Function.Arguments)
+	return nil
+}
+
+func (a *assembler) build() *Response {
+	resp := &Response{
+		ID:      a.id,
+		Object:  ObjectCompletion,
+		Created: a.created,
+		Model:   a.model,
+		Usage:   a.usage,
+	}
+	for _, cb := range a.choices {
+		if !cb.touched {
+			continue
+		}
+		msg := Message{Role: cb.role, Content: cb.content.String()}
+		for _, tb := range cb.tools {
+			if !tb.touched {
+				continue
+			}
+			msg.ToolCalls = append(msg.ToolCalls, ToolCall{
+				ID:       tb.id,
+				Type:     tb.typ,
+				Function: FunctionCall{Name: tb.name, Arguments: tb.args.String()},
+			})
+		}
+		resp.Choices = append(resp.Choices, Choice{
+			Index:        cb.index,
+			Message:      msg,
+			FinishReason: cb.finishReason,
+		})
+	}
+	return resp
+}
+
+// streamChunk is one SSE data payload.
+type streamChunk struct {
+	ID      string              `json:"id"`
+	Object  string              `json:"object"`
+	Created int64               `json:"created"`
+	Model   string              `json:"model"`
+	Choices []streamChunkChoice `json:"choices"`
+	Usage   *Usage              `json:"usage"`
+}
+
+type streamChunkChoice struct {
+	Index        int         `json:"index"`
+	Delta        streamDelta `json:"delta"`
+	FinishReason *string     `json:"finish_reason"`
+}
+
+type streamDelta struct {
+	Role      string           `json:"role,omitempty"`
+	Content   string           `json:"content,omitempty"`
+	ToolCalls []streamToolCall `json:"tool_calls,omitempty"`
+}
+
+type streamToolCall struct {
+	Index    int            `json:"index"`
+	ID       string         `json:"id,omitempty"`
+	Type     string         `json:"type,omitempty"`
+	Function streamFunction `json:"function,omitempty"`
+}
+
+type streamFunction struct {
+	Name      string `json:"name,omitempty"`
+	Arguments string `json:"arguments,omitempty"`
+}

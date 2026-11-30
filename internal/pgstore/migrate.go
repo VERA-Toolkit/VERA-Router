@@ -22,8 +22,8 @@ type migration struct {
 
 // migrations is the append-only schema history. Each migration is applied
 // inside the Migrate transaction together with its schema_migrations row.
-// Version 1 only establishes the Router persistence format; domain tables land
-// with WP-R02 and must be added as later migrations, not by editing this entry.
+// Version 1 only establishes the Router persistence format; domain tables are
+// added by later migrations, never by editing this entry.
 var migrations = []migration{
 	{version: 1, format: FormatV1},
 }

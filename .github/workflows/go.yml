@@ -19,6 +19,6 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-          cache: false # No external dependencies or go.sum in bootstrap.
+          cache: true # go.sum pins the pgx/v5 dependency.
       - name: Format, vet, test and build
         run: bash scripts/check.sh

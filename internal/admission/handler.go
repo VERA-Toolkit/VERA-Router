@@ -195,9 +195,13 @@ func (h *Handler) writeUnknown(w http.ResponseWriter, call Call) {
 }
 
 // writeConflict reports a same-identity content conflict (409) without touching
-// the stored row. p1 is unknown, never a false not_committed.
+// the stored row. The conflict is only reachable after reading the committed row
+// for this identity, so p1 knowledge is committed; the other three axes stay
+// unknown, and no receipt is disclosed for the conflicting binding.
 func (h *Handler) writeConflict(w http.ResponseWriter, call Call) {
-	resp := baseResponse(resultError, callToJSON(call), knowledgeAllUnknown(), availabilityUnknown)
+	resp := baseResponse(resultError, callToJSON(call),
+		knowledgeJSON{P1: knowledgeCommitted, Dispatch: knowledgeUnknown, Content: knowledgeUnknown, Cost: knowledgeUnknown},
+		availabilityUnknown)
 	resp.Error = &errorJSON{Code: codeBindingConflict, Message: codeBindingConflict}
 	h.writeJSON(w, http.StatusConflict, resp)
 }

@@ -324,8 +324,11 @@ func TestStartSameIdentityDifferentContentConflicts(t *testing.T) {
 	if env.Receipt != nil {
 		t.Fatal("conflict returned a receipt; the committed fact must not be replaced")
 	}
-	if env.Knowledge.P1 != knowledgeUnknown {
-		t.Fatalf("knowledge.p1 = %q; want unknown (never a false not_committed)", env.Knowledge.P1)
+	if env.Knowledge.P1 != knowledgeCommitted {
+		t.Fatalf("knowledge.p1 = %q; want committed (the conflict was decided by reading a committed P1)", env.Knowledge.P1)
+	}
+	if env.Knowledge.Dispatch != knowledgeUnknown || env.Knowledge.Content != knowledgeUnknown || env.Knowledge.Cost != knowledgeUnknown {
+		t.Fatalf("knowledge = %+v; want dispatch/content/cost unknown", env.Knowledge)
 	}
 
 	// The original row is untouched: a lookup still reports the original receipt.
@@ -335,6 +338,65 @@ func TestStartSameIdentityDifferentContentConflicts(t *testing.T) {
 	_, lookupEnv := do(t, h, lookupPath, lookupBody(t, 1))
 	if lookupEnv.Receipt == nil || lookupEnv.Receipt.ReceiptID != firstEnv.Receipt.ReceiptID {
 		t.Fatalf("lookup receipt = %+v; want the original %q", lookupEnv.Receipt, firstEnv.Receipt.ReceiptID)
+	}
+}
+
+// TestConflictEnvelopeKeepsCommittedP1Knowledge pins the §3 rule that an error
+// response keeps the commit knowledge the code actually has: a conflict is
+// decided by reading the committed P1 for this identity, so p1=committed, while
+// no receipt of the other binding is disclosed.
+func TestConflictEnvelopeKeepsCommittedP1Knowledge(t *testing.T) {
+	h, _ := newTestHandler()
+	if rec, _ := do(t, h, startPath, defaultStartOptions().body(t)); rec.Code != http.StatusCreated {
+		t.Fatalf("first status = %d; want 201", rec.Code)
+	}
+
+	changed := defaultStartOptions()
+	changed.content = `{"model":"test-model","messages":[{"role":"user","content":"different"}]}`
+	body := changed.body(t)
+
+	for attempt := 0; attempt < 2; attempt++ {
+		rec, env := do(t, h, startPath, body)
+
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("attempt %d status = %d; want 409 (body %s)", attempt, rec.Code, rec.Body.String())
+		}
+		if env.Version != 1 {
+			t.Fatalf("version = %d; want 1", env.Version)
+		}
+		if env.Result != resultError {
+			t.Fatalf("result = %q; want %q", env.Result, resultError)
+		}
+		if env.Call == nil {
+			t.Fatal("call is null; a conflict must echo the requested identity")
+		}
+		if env.Call.Namespace != testNamespace || env.Call.Generation != testGeneration || env.Call.CallID != testCallID {
+			t.Fatalf("call = %+v; want the requested identity", *env.Call)
+		}
+		wantKnowledge := knowledgeJSON{
+			P1:       knowledgeCommitted,
+			Dispatch: knowledgeUnknown,
+			Content:  knowledgeUnknown,
+			Cost:     knowledgeUnknown,
+		}
+		if env.Knowledge != wantKnowledge {
+			t.Fatalf("attempt %d knowledge = %+v; want p1=committed with the other axes unknown", attempt, env.Knowledge)
+		}
+		if env.Receipt != nil {
+			t.Fatal("receipt is not null; a conflict must not disclose the other binding's receipt")
+		}
+		if string(env.Ack) != "null" {
+			t.Fatalf("ack = %s; want null", env.Ack)
+		}
+		if env.Error == nil || env.Error.Code != codeBindingConflict || env.Error.Message == "" {
+			t.Fatalf("error = %+v; want code %q with a non-empty message", env.Error, codeBindingConflict)
+		}
+		if env.Availability != availabilityUnknown {
+			t.Fatalf("availability = %q; want unknown", env.Availability)
+		}
+		if strings.Contains(rec.Body.String(), "receipt_id") {
+			t.Fatalf("conflict body leaks a receipt: %s", rec.Body.String())
+		}
 	}
 }
 

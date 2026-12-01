@@ -26,6 +26,31 @@ type migration struct {
 // added by later migrations, never by editing this entry.
 var migrations = []migration{
 	{version: 1, format: FormatV1},
+	{
+		// Managed-call P1 admission only. The primary key is the logical call
+		// identity (namespace, generation, call_id): concurrent admission of
+		// the same identity conflicts instead of producing a second row, and
+		// the unique receipt_id makes each admission fact addressable exactly
+		// once. The columns are exactly the frozen contract's minimal set;
+		// subject/scope, keyed fingerprint and the existing persistence
+		// contracts for cost, dispatch and terminal facts are NOT here and are
+		// not proven by this migration.
+		version: 2,
+		format:  FormatV1,
+		statements: []string{
+			`CREATE TABLE router.managed_calls (
+				namespace      text        NOT NULL,
+				generation     uuid        NOT NULL,
+				call_id        uuid        NOT NULL,
+				protocol       text        NOT NULL,
+				content_sha256 bytea       NOT NULL,
+				receipt_id     uuid        NOT NULL,
+				admitted_at    timestamptz NOT NULL,
+				PRIMARY KEY (namespace, generation, call_id),
+				CONSTRAINT managed_calls_receipt_id_key UNIQUE (receipt_id)
+			)`,
+		},
+	},
 }
 
 // Migrate applies pending schema migrations under an advisory lock and records

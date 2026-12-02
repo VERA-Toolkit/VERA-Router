@@ -6,3 +6,15 @@
   a DDL-free startup compatibility check (`Check`) with a format conversion and
   compatibility matrix.
 - Add `cmd/vera-router-maintain` as the explicit maintenance entry point.
+- Add `internal/admission`: managed-call v1 start (P1 admission) and lookup with
+  same-content idempotency, an explicit content conflict, and no overwrite of
+  committed facts. No keyed fingerprint, subject/scope, cost, dispatch or
+  provider dispatch.
+- Add schema version 2: `router.managed_calls` with the contract's minimal column
+  set, the logical call identity primary key and a unique `receipt_id`.
+- Add `cmd/vera-router-dev`: development-only loopback entry point that is off by
+  default, injects a fixed `dev:local` verifier explicitly, labels every
+  response, and checks the schema without migrating.
+- Add `internal/devstub`: deterministic synthetic Chat Completions response that
+  proves codec wiring only.
+- Add `scripts/pg-integration-test.sh`: one-off Podman PostgreSQL harness.

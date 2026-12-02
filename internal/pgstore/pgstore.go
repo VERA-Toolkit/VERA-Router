@@ -15,7 +15,7 @@ import "errors"
 // SchemaVersion is the newest migration version this package knows how to
 // apply. Migrate applies every migration up to SchemaVersion; Check refuses
 // any other version.
-const SchemaVersion = 1
+const SchemaVersion = 2
 
 // Error identities returned by this package. Callers must classify failures
 // with errors.Is rather than by matching error text.

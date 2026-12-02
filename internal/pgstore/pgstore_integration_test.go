@@ -163,7 +163,7 @@ func TestMigrateRollsBackOnFailure(t *testing.T) {
 
 	orig := migrations
 	migrations = append(append([]migration(nil), orig...), migration{
-		version: 2,
+		version: SchemaVersion + 1,
 		format:  FormatV1,
 		statements: []string{
 			"CREATE TABLE router.r01_rollback_probe (id integer)",
@@ -184,11 +184,11 @@ func TestMigrateRollsBackOnFailure(t *testing.T) {
 	}
 
 	var versionRows int
-	if err := p.pool.QueryRow(ctx, "SELECT COUNT(*) FROM router.schema_migrations WHERE version = 2").Scan(&versionRows); err != nil {
-		t.Fatalf("count version 2 rows: %v", err)
+	if err := p.pool.QueryRow(ctx, "SELECT COUNT(*) FROM router.schema_migrations WHERE version = $1", SchemaVersion+1).Scan(&versionRows); err != nil {
+		t.Fatalf("count appended version rows: %v", err)
 	}
 	if versionRows != 0 {
-		t.Fatalf("version 2 rows = %d; want 0 (migration must roll back)", versionRows)
+		t.Fatalf("appended version rows = %d; want 0 (migration must roll back)", versionRows)
 	}
 
 	var probeExists bool
@@ -197,6 +197,71 @@ func TestMigrateRollsBackOnFailure(t *testing.T) {
 	}
 	if probeExists {
 		t.Fatal("rollback probe table still exists; want it removed by rollback")
+	}
+}
+
+// TestMigrateUpgradesAnExistingV1Database proves the v2 migration is an
+// append-only upgrade on top of version 1 in a real database: version 1 alone
+// has no domain table, and applying the full history afterwards reaches version
+// 2 with router.managed_calls present. It uses its own scratch database so the
+// shared test database is untouched.
+func TestMigrateUpgradesAnExistingV1Database(t *testing.T) {
+	dsn := testDSN(t)
+	admin := connectPool(t, dsn)
+	ctx := context.Background()
+
+	const scratchDB = "vera_router_r02_upgrade_scratch"
+	dropScratchDatabase(t, admin, ctx, scratchDB)
+	if _, err := admin.pool.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{scratchDB}.Sanitize()); err != nil {
+		t.Fatalf("create scratch database: %v", err)
+	}
+	t.Cleanup(func() {
+		dropScratchDatabase(t, admin, context.Background(), scratchDB)
+	})
+
+	orig := migrations
+	migrations = orig[:1]
+	v1 := connectPool(t, replaceDatabaseName(t, dsn, scratchDB))
+	v1Err := v1.Migrate(ctx)
+	migrations = orig
+	if v1Err != nil {
+		t.Fatalf("Migrate to version 1: %v", v1Err)
+	}
+
+	var version int
+	if err := v1.pool.QueryRow(ctx, "SELECT MAX(version) FROM router.schema_migrations").Scan(&version); err != nil {
+		t.Fatalf("read version after v1 migrate: %v", err)
+	}
+	if version != 1 {
+		t.Fatalf("version after v1 migrate = %d; want 1", version)
+	}
+	var tableBefore bool
+	if err := v1.pool.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = 'router' AND tablename = 'managed_calls')").Scan(&tableBefore); err != nil {
+		t.Fatalf("check managed_calls before upgrade: %v", err)
+	}
+	if tableBefore {
+		t.Fatal("managed_calls exists at version 1; the domain table belongs to version 2")
+	}
+
+	v2 := connectPool(t, replaceDatabaseName(t, dsn, scratchDB))
+	if err := v2.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate v1 -> v2: %v", err)
+	}
+	if err := v2.Check(ctx); err != nil {
+		t.Fatalf("Check after v1 -> v2: %v", err)
+	}
+	if err := v2.pool.QueryRow(ctx, "SELECT MAX(version) FROM router.schema_migrations").Scan(&version); err != nil {
+		t.Fatalf("read version after v2 migrate: %v", err)
+	}
+	if version != 2 {
+		t.Fatalf("version after upgrade = %d; want 2", version)
+	}
+	var tableAfter bool
+	if err := v2.pool.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = 'router' AND tablename = 'managed_calls')").Scan(&tableAfter); err != nil {
+		t.Fatalf("check managed_calls after upgrade: %v", err)
+	}
+	if !tableAfter {
+		t.Fatal("managed_calls is missing after upgrading to version 2")
 	}
 }
 
@@ -237,9 +302,14 @@ func TestMigratePermissionDeniedNoArtifacts(t *testing.T) {
 	}
 }
 
+// restrictedRolePassword is the test-only password for the restricted roles.
+// The integration harness requires password (scram-sha-256) authentication and
+// rejects trust, so a role without a password cannot log in.
+const restrictedRolePassword = "restricted-test-password"
+
 func createRestrictedRole(t *testing.T, admin *Pool, ctx context.Context, role, db string) {
 	t.Helper()
-	if _, err := admin.pool.Exec(ctx, "CREATE ROLE "+pgx.Identifier{role}.Sanitize()+" LOGIN"); err != nil {
+	if _, err := admin.pool.Exec(ctx, "CREATE ROLE "+pgx.Identifier{role}.Sanitize()+" LOGIN PASSWORD '"+restrictedRolePassword+"'"); err != nil {
 		t.Fatalf("create restricted role: %v", err)
 	}
 	if _, err := admin.pool.Exec(ctx, "GRANT CONNECT ON DATABASE "+pgx.Identifier{db}.Sanitize()+" TO "+pgx.Identifier{role}.Sanitize()); err != nil {
@@ -290,7 +360,7 @@ func restrictedDSN(t *testing.T, dsn, role string) string {
 	if err != nil {
 		t.Fatalf("parse test DSN: %v", err)
 	}
-	u.User = url.User(role)
+	u.User = url.UserPassword(role, restrictedRolePassword)
 	return u.String()
 }
 

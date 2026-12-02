@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Command vera-router-dev is the development-only managed-call entry point.
+//
+// It exists so the managed-call start/lookup wiring can be exercised against a
+// local PostgreSQL. It is disabled by default: it refuses to run without
+// --dev-unauthenticated, it refuses any non-loopback listen address, and it
+// labels every response as development-only, unauthenticated and unisolated.
+// It is not a product server and must not be deployed.
+//
+// Startup performs the readiness check only. Schema migration stays an
+// explicit maintenance action (cmd/vera-router-maintain -migrate); this command
+// never migrates, creates a database, or falls back to an in-memory store.
+//
+// The development identity verifier is injected here and nowhere else: the
+// admission package's default construction remains fail-closed.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"time"
+
+	"github.com/VERA-Toolkit/VERA-Router/internal/admission"
+	"github.com/VERA-Toolkit/VERA-Router/internal/deepseek"
+	"github.com/VERA-Toolkit/VERA-Router/internal/devstub"
+	"github.com/VERA-Toolkit/VERA-Router/internal/pgstore"
+)
+
+const (
+	dsnEnv = "VERA_ROUTER_PG_DSN"
+
+	// devPrincipal is the fixed identity every request resolves to in
+	// development. It is not a credential and carries no scope.
+	devPrincipal = "dev:local"
+
+	// devSafetyHeader labels every response of this entry point.
+	devSafetyHeader = "X-VERA-Dev-Safety"
+	devSafetyValue  = "development-only, unauthenticated, unisolated"
+
+	// syntheticPath and syntheticHeader label the synthetic Chat Completions
+	// stub route, which never calls a provider.
+	syntheticPath   = "/dev/synthetic/chat"
+	syntheticHeader = "X-VERA-Synthetic"
+	syntheticValue  = "stub"
+
+	maxDevBodyBytes = 1 << 20 // 1 MiB
+)
+
+func main() {
+	os.Exit(run(os.Args[1:]))
+}
+
+func run(args []string) int {
+	fs := flag.NewFlagSet("vera-router-dev", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	addr := fs.String("addr", "127.0.0.1:8080", "loopback listen address")
+	devUnauthenticated := fs.Bool("dev-unauthenticated", false,
+		"serve the unauthenticated development entry point (required; the server is disabled without it)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if !*devUnauthenticated {
+		fmt.Fprintln(os.Stderr, "refusing to serve: this development entry point is disabled by default; pass --dev-unauthenticated")
+		return 2
+	}
+	if err := requireLoopback(*addr); err != nil {
+		fmt.Fprintf(os.Stderr, "refusing to serve: %v\n", err)
+		return 2
+	}
+
+	dsn := os.Getenv(dsnEnv)
+	if dsn == "" {
+		fmt.Fprintf(os.Stderr, "%s is not set\n", dsnEnv)
+		return 2
+	}
+
+	pool, err := pgstore.NewPool(dsn)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid config: %v\n", err)
+		return 2
+	}
+	defer pool.Close()
+
+	ctx := context.Background()
+	if err := pool.Connect(ctx); err != nil {
+		fmt.Fprintf(os.Stderr, "connect: %v\n", err)
+		return 1
+	}
+	// Check only. The development server never migrates.
+	if err := pool.Check(ctx); err != nil {
+		fmt.Fprintf(os.Stderr, "not ready: %v\n", err)
+		return 1
+	}
+
+	svc := admission.NewService(admission.NewPGStore(pool))
+	mux := http.NewServeMux()
+	// The verifier is injected explicitly here: every request is authenticated
+	// as the fixed development principal. No other entry point does this, and
+	// the admission package default still rejects every request.
+	mux.Handle("/vera/managed/v1/", admission.NewHandler(svc, devIdentity))
+	mux.HandleFunc("POST "+syntheticPath, handleSyntheticChat)
+
+	srv := &http.Server{
+		Addr:              *addr,
+		Handler:           withDevHeaders(mux),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	log.Printf("vera-router-dev serving on %s: development-only, unauthenticated, unisolated; schema checked, not migrated", *addr)
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		fmt.Fprintf(os.Stderr, "serve: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+// devIdentity is the development-only identity verifier. It authenticates every
+// request as the fixed development principal and never inspects the request, so
+// it proves nothing about real authentication.
+func devIdentity(context.Context, *http.Request) (admission.Identity, error) {
+	return admission.Identity{Principal: devPrincipal}, nil
+}
+
+// withDevHeaders marks every response of this entry point.
+func withDevHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(devSafetyHeader, devSafetyValue)
+		next.ServeHTTP(w, r)
+	})
+}
+
+// handleSyntheticChat returns a deterministic synthetic Chat Completions
+// response for a Chat Completions request. It contacts no provider and proves
+// nothing about provider availability; it only exercises the internal/deepseek
+// codec and its wiring.
+func handleSyntheticChat(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxDevBodyBytes))
+	if err != nil {
+		http.Error(w, "request body could not be read", http.StatusBadRequest)
+		return
+	}
+	var req deepseek.Request
+	if err := json.Unmarshal(body, &req); err != nil {
+		http.Error(w, "invalid chat request: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	resp, err := devstub.Chat(&req)
+	if err != nil {
+		http.Error(w, "invalid chat request: "+err.Error(), http.StatusUnprocessableEntity)
+		return
+	}
+	payload, err := json.Marshal(resp)
+	if err != nil {
+		http.Error(w, "encode synthetic response failed", http.StatusInternalServerError)
+		return
+	}
+	// Decode the payload before serving it, so a codec break surfaces here
+	// instead of in a consumer that cannot read the stub.
+	if _, err := deepseek.DecodeResponse(payload); err != nil {
+		http.Error(w, "synthetic response failed codec round-trip: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set(syntheticHeader, syntheticValue)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(payload)
+}
+
+// requireLoopback accepts only a loopback IP listen address. A hostname is
+// rejected even when it resolves to loopback, so the binding cannot change with
+// name resolution.
+func requireLoopback(addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("address %q: %w", addr, err)
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("address %q is not a loopback IP; this entry point serves 127.0.0.1 only", addr)
+	}
+	return nil
+}

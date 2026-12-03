@@ -25,7 +25,7 @@ func testPGPool(t *testing.T) *pgstore.Pool {
 	t.Helper()
 	dsn := os.Getenv(pgDSNEnv)
 	if dsn == "" {
-		t.Skipf("%s is not set; skipping PostgreSQL integration test", pgDSNEnv)
+		t.Skipf("SKIP (PostgreSQL admission integration): %s is not set; real PostgreSQL behavior is NOT verified by this run", pgDSNEnv)
 	}
 	p, err := pgstore.NewPool(dsn)
 	if err != nil {

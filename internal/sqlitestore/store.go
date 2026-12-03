@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	// The pure-Go SQLite driver: no CGO, matching the client's existing choice.
@@ -51,6 +52,9 @@ var ErrNotConnected = errors.New("sqlitestore: not connected")
 type Store struct {
 	db   *sql.DB
 	path string
+
+	closeOnce sync.Once
+	closeErr  error
 }
 
 var _ admission.Store = (*Store)(nil)
@@ -139,14 +143,20 @@ func (s *Store) Check(ctx context.Context) error {
 // SchemaVersion reports the bootstrap schema version.
 func (s *Store) SchemaVersion() int { return SchemaVersion }
 
-// Close closes the database handle. It is safe to call more than once.
+// Close closes the database handle. It is safe to call more than once and
+// concurrently: the handle is closed exactly once and every caller observes the
+// same result. The database field itself is never reassigned, so a Close racing
+// with a request cannot turn a live handle into a nil one.
 func (s *Store) Close() error {
-	if s == nil || s.db == nil {
+	if s == nil {
 		return nil
 	}
-	err := s.db.Close()
-	s.db = nil
-	return err
+	s.closeOnce.Do(func() {
+		if s.db != nil {
+			s.closeErr = s.db.Close()
+		}
+	})
+	return s.closeErr
 }
 
 // Admit implements admission.Store.Admit.

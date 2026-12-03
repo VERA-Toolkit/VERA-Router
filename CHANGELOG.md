@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Add a single-user SQLite bootstrap backend (`internal/sqlitestore`) for the
+  admission store seam. Set `VERA_ROUTER_SQLITE_PATH` to choose the file (default
+  `./vera-router.db`); the bootstrap schema is created on first open.
+- `cmd/vera-router-dev` no longer requires `VERA_ROUTER_PG_DSN`. Without it the
+  server admits and looks up managed calls in the SQLite bootstrap store instead
+  of refusing to start; with it, the PostgreSQL path is unchanged. The bootstrap
+  store is single-user, non-production and never an acceptance anchor.
+- The bootstrap store's `Close` is safe to call concurrently and more than once.
 - Add `internal/pgstore`: explicit PostgreSQL schema maintenance (`Migrate`) and
   a DDL-free startup compatibility check (`Check`) with a format conversion and
   compatibility matrix.

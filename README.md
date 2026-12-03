@@ -5,10 +5,12 @@ Outbound request routing library.
 ## Status
 
 The implemented areas are the explicit PostgreSQL schema maintenance and startup
-compatibility check under `internal/pgstore`, the managed-call v1 `start`
-(P1 admission) and `lookup` operations under `internal/admission`, the
-Chat Completions codec under `internal/deepseek`, and a development-only HTTP
-entry point under `cmd/vera-router-dev`.
+compatibility check under `internal/pgstore`, a store seam for managed-call
+admission under `internal/admission` with a PostgreSQL implementation and a
+single-user SQLite bootstrap backend under `internal/sqlitestore`, the
+managed-call v1 `start` (P1 admission) and `lookup` operations under
+`internal/admission`, the Chat Completions codec under `internal/deepseek`, and a
+development-only HTTP entry point under `cmd/vera-router-dev`.
 
 This is a deliberately partial, non-security slice. It stores no subject or
 scope, computes no keyed request fingerprint, performs no ownership or
@@ -28,8 +30,15 @@ this package relies on to distinguish permission-denied from missing-schema
 refusals; `lib/pq` is in maintenance mode and defers to pgx for new work.
 
 The single-user bootstrap backend additionally uses `modernc.org/sqlite`
-v1.63.0 (pure Go, no CGO), the same driver the client already ships. It is
-selected only when no PostgreSQL DSN is configured.
+v1.63.0 (BSD-3-Clause, pure Go, no CGO), the same driver the client already
+ships. It is selected only when no PostgreSQL DSN is configured. Its transitive
+modules (`modernc.org/libc`, `modernc.org/memory`, `modernc.org/mathutil`,
+`bigfft`, `go-humanize`, `go-isatty`, `go-strftime`, `google/uuid`,
+`golang.org/x/sys`) are MIT or BSD-3-Clause and add roughly 240 MB of extracted
+module cache on a clean machine. Because the driver is pure Go, `check.sh` needs
+no C toolchain. Adopting the driver also raised the indirect
+`golang.org/x/sync` requirement from v0.22.0 to v0.24.0; this module does not use
+its API, it is a module-graph consequence of the new dependency.
 
 ## Zero-dependency bootstrap (SQLite)
 
@@ -110,7 +119,8 @@ VERA_ROUTER_PG_DSN='postgres://user@127.0.0.1:5433/vera_dev?sslmode=disable' \
   go run ./cmd/vera-router-maintain -check
 ```
 
-The DSN is read from `VERA_ROUTER_PG_DSN`; it is never hard-coded in product
+The DSN is read from `VERA_ROUTER_PG_DSN`; when it is unset the development
+entry point uses the SQLite bootstrap store. It is never hard-coded in product
 code.
 
 ## Managed-call start and lookup
@@ -153,6 +163,8 @@ development-only:
 - Every response carries `X-VERA-Dev-Safety: development-only, unauthenticated,
   unisolated`.
 - Startup calls `Check` only. Migrating stays an explicit maintenance action.
+  Without `VERA_ROUTER_PG_DSN` the entry point serves from the SQLite bootstrap
+  store instead (see above).
 
 ```sh
 VERA_ROUTER_PG_DSN='postgres://user@127.0.0.1:PORT/vera_router_it?sslmode=disable' \
@@ -209,7 +221,10 @@ one adaptation point (`internal/deepseek/provider.go`) and nowhere else.
 - `internal/devstub/`: deterministic synthetic Chat Completions response for
   codec wiring only.
 - `internal/pgstore/`: PostgreSQL pool ownership, format conversion,
-  compatibility matrix, migration, and startup check.
+  compatibility matrix, migration, and startup check; also the PostgreSQL
+  implementation of the admission store seam.
+- `internal/sqlitestore/`: single-user SQLite bootstrap backend for the admission
+  store seam. Bootstrap-only, non-production and never an acceptance anchor.
 
 No extra framework, endpoint, domain model, or cross-repository dependency is
 implied by this layout.

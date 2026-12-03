@@ -27,27 +27,27 @@ const (
 // conflict) so the wire behaviour can be tested without a database.
 type fakeStore struct {
 	mu   sync.Mutex
-	rows map[string]*storedCall
+	rows map[string]*StoredCall
 
 	lookupErr        error
 	admitErr         error
 	commitUnknown    bool
 	readExistingFail bool
-	raceWith         *storedCall
+	raceWith         *StoredCall
 
 	lookupCalls int
 	admitCalls  int
 }
 
 func newFakeStore() *fakeStore {
-	return &fakeStore{rows: map[string]*storedCall{}}
+	return &fakeStore{rows: map[string]*StoredCall{}}
 }
 
 func storeKey(c Call) string {
 	return c.Namespace + "|" + c.Generation + "|" + c.CallID
 }
 
-func (s *fakeStore) admit(_ context.Context, in admitInput) (bool, *storedCall, error) {
+func (s *fakeStore) Admit(_ context.Context, in AdmitInput) (bool, *StoredCall, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.admitCalls++
@@ -56,9 +56,9 @@ func (s *fakeStore) admit(_ context.Context, in admitInput) (bool, *storedCall, 
 	case s.admitErr != nil:
 		return false, nil, s.admitErr
 	case s.commitUnknown:
-		return false, nil, errStoreCommitUnknown
+		return false, nil, ErrStoreCommitUnknown
 	case s.readExistingFail:
-		return false, nil, errStoreReadExisting
+		return false, nil, ErrStoreReadExisting
 	case s.raceWith != nil:
 		race := *s.raceWith
 		s.rows[storeKey(in.Call)] = &race
@@ -69,7 +69,7 @@ func (s *fakeStore) admit(_ context.Context, in admitInput) (bool, *storedCall, 
 		clone := *existing
 		return false, &clone, nil
 	}
-	s.rows[storeKey(in.Call)] = &storedCall{
+	s.rows[storeKey(in.Call)] = &StoredCall{
 		Protocol:      in.Protocol,
 		ContentSHA256: append([]byte(nil), in.ContentSHA256[:]...),
 		ReceiptID:     in.ReceiptID,
@@ -78,7 +78,7 @@ func (s *fakeStore) admit(_ context.Context, in admitInput) (bool, *storedCall, 
 	return true, nil, nil
 }
 
-func (s *fakeStore) lookup(_ context.Context, call Call) (*storedCall, error) {
+func (s *fakeStore) Lookup(_ context.Context, call Call) (*StoredCall, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.lookupCalls++
@@ -93,10 +93,10 @@ func (s *fakeStore) lookup(_ context.Context, call Call) (*storedCall, error) {
 	return &clone, nil
 }
 
-func (s *fakeStore) snapshot() map[string]storedCall {
+func (s *fakeStore) snapshot() map[string]StoredCall {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make(map[string]storedCall, len(s.rows))
+	out := make(map[string]StoredCall, len(s.rows))
 	for k, v := range s.rows {
 		out[k] = *v
 	}
@@ -430,7 +430,7 @@ func TestStartConcurrentInsertLosesToCommittedRow(t *testing.T) {
 	st := newFakeStore()
 	// Seed the row a concurrent admission would have committed, with a
 	// different receipt and a different content digest.
-	st.raceWith = &storedCall{
+	st.raceWith = &StoredCall{
 		Protocol:      protocolOpenAIChat,
 		ContentSHA256: []byte("not-the-same-content-digest-32b!!"),
 		ReceiptID:     "33333333-3333-4333-8333-333333333333",

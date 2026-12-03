@@ -27,6 +27,27 @@ connection pool (`pgxpool`) and typed `*pgconn.PgError` SQLSTATE codes, which
 this package relies on to distinguish permission-denied from missing-schema
 refusals; `lib/pq` is in maintenance mode and defers to pgx for new work.
 
+The single-user bootstrap backend additionally uses `modernc.org/sqlite`
+v1.63.0 (pure Go, no CGO), the same driver the client already ships. It is
+selected only when no PostgreSQL DSN is configured.
+
+## Zero-dependency bootstrap (SQLite)
+
+A single device can run the development Router with no external service. When
+`VERA_ROUTER_PG_DSN` is unset, `cmd/vera-router-dev` opens a single-user SQLite
+file instead (default `./vera-router.db`, override with
+`VERA_ROUTER_SQLITE_PATH`) and creates its schema on first open:
+
+```sh
+VERA_ROUTER_SQLITE_PATH=./vera-router.db go run ./cmd/vera-router-dev \
+  --dev-unauthenticated --addr 127.0.0.1:8080
+```
+
+The SQLite backend is **single-user, bootstrap-only and non-production**; it is
+never an acceptance anchor. PostgreSQL remains the authority for every managed
+call admission claim. Startup prints the bootstrap status, and the PostgreSQL
+readiness check/migration path is unchanged when a DSN is set.
+
 ## Requirements and checks
 
 - Go 1.27.4.

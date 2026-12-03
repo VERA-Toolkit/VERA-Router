@@ -110,7 +110,7 @@ func (s *Service) Admit(ctx context.Context, req StartRequest) (AdmitResult, err
 
 	digest := contentSHA256(req)
 
-	existing, err := s.store.lookup(ctx, req.Call)
+	existing, err := s.store.Lookup(ctx, req.Call)
 	if err != nil {
 		return AdmitResult{}, fmt.Errorf("%w: lookup existing: %v", ErrReadUnavailable, err)
 	}
@@ -124,7 +124,7 @@ func (s *Service) Admit(ctx context.Context, req StartRequest) (AdmitResult, err
 	}
 	admittedAt := time.Now().UTC().Truncate(time.Millisecond)
 
-	inserted, raced, err := s.store.admit(ctx, admitInput{
+	inserted, raced, err := s.store.Admit(ctx, AdmitInput{
 		Call:          req.Call,
 		Protocol:      req.Protocol,
 		ContentSHA256: digest,
@@ -141,9 +141,9 @@ func (s *Service) Admit(ctx context.Context, req StartRequest) (AdmitResult, err
 		// A concurrent insert won between our lookup and admit; classify it
 		// against the committed row instead of reporting a second admission.
 		return classifyExisting(raced, digest)
-	case errors.Is(err, errStoreCommitUnknown):
+	case errors.Is(err, ErrStoreCommitUnknown):
 		return AdmitResult{}, &Indeterminate{Call: req.Call, Phase: "commit", Cause: err}
-	case errors.Is(err, errStoreReadExisting):
+	case errors.Is(err, ErrStoreReadExisting):
 		return AdmitResult{}, fmt.Errorf("%w: read existing receipt: %v", ErrReceiptUnavailable, err)
 	default:
 		return AdmitResult{}, fmt.Errorf("%w: admit: %v", ErrRecording, err)
@@ -157,7 +157,7 @@ func (s *Service) Lookup(ctx context.Context, req LookupRequest) (LookupResult, 
 	if s.store == nil {
 		return LookupResult{}, ErrReadUnavailable
 	}
-	row, err := s.store.lookup(ctx, req.Call)
+	row, err := s.store.Lookup(ctx, req.Call)
 	if err != nil {
 		return LookupResult{}, fmt.Errorf("%w: lookup: %v", ErrReadUnavailable, err)
 	}
@@ -173,7 +173,7 @@ func (s *Service) Lookup(ctx context.Context, req LookupRequest) (LookupResult, 
 // classifyExisting decides the result of a re-delivery against a committed row.
 // A differing content digest is a conflict; the committed row is reported
 // unchanged and is never overwritten.
-func classifyExisting(row *storedCall, digest [32]byte) (AdmitResult, error) {
+func classifyExisting(row *StoredCall, digest [32]byte) (AdmitResult, error) {
 	if row == nil {
 		return AdmitResult{}, ErrReceiptUnavailable
 	}

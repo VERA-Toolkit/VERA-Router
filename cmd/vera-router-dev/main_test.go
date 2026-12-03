@@ -3,13 +3,16 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/VERA-Toolkit/VERA-Router/internal/devstub"
+	"github.com/VERA-Toolkit/VERA-Router/internal/sqlitestore"
 )
 
 func TestRunIsDisabledWithoutExplicitOptIn(t *testing.T) {
@@ -31,10 +34,21 @@ func TestRunRefusesNonLoopbackAddress(t *testing.T) {
 	}
 }
 
-func TestRunRequiresDSNAfterOptIn(t *testing.T) {
+func TestOpenStoreWithoutDSNUsesBootstrapStore(t *testing.T) {
 	t.Setenv(dsnEnv, "")
-	if code := run([]string{"--dev-unauthenticated", "--addr", "127.0.0.1:8080"}); code != 2 {
-		t.Fatalf("run without %s = %d; want 2", dsnEnv, code)
+	path := filepath.Join(t.TempDir(), "router.db")
+	t.Setenv(sqlitePathEnv, path)
+
+	st, closeStore, err := openStore(context.Background())
+	if err != nil {
+		t.Fatalf("openStore: %v", err)
+	}
+	defer closeStore()
+	if got := st.(*sqlitestore.Store).Path(); got != path {
+		t.Fatalf("store path = %q; want %q", got, path)
+	}
+	if err := st.(*sqlitestore.Store).Check(context.Background()); err != nil {
+		t.Fatalf("Check: %v", err)
 	}
 }
 

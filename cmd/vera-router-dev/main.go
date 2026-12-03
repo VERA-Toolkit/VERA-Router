@@ -33,10 +33,12 @@ import (
 	"github.com/VERA-Toolkit/VERA-Router/internal/deepseek"
 	"github.com/VERA-Toolkit/VERA-Router/internal/devstub"
 	"github.com/VERA-Toolkit/VERA-Router/internal/pgstore"
+	"github.com/VERA-Toolkit/VERA-Router/internal/sqlitestore"
 )
 
 const (
-	dsnEnv = "VERA_ROUTER_PG_DSN"
+	dsnEnv        = "VERA_ROUTER_PG_DSN"
+	sqlitePathEnv = "VERA_ROUTER_SQLITE_PATH"
 
 	// devPrincipal is the fixed identity every request resolves to in
 	// development. It is not a credential and carries no scope.
@@ -77,31 +79,18 @@ func run(args []string) int {
 		return 2
 	}
 
-	dsn := os.Getenv(dsnEnv)
-	if dsn == "" {
-		fmt.Fprintf(os.Stderr, "%s is not set\n", dsnEnv)
-		return 2
-	}
-
-	pool, err := pgstore.NewPool(dsn)
+	// Store selection: an explicit PostgreSQL DSN is the authoritative path.
+	// Without one, the server falls back to the single-user SQLite bootstrap
+	// store so that one device can run with zero external services. The SQLite
+	// path is never an acceptance anchor.
+	admissionStore, closeStore, err := openStore(context.Background())
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "invalid config: %v\n", err)
-		return 2
-	}
-	defer pool.Close()
-
-	ctx := context.Background()
-	if err := pool.Connect(ctx); err != nil {
-		fmt.Fprintf(os.Stderr, "connect: %v\n", err)
+		fmt.Fprintf(os.Stderr, "store: %v\n", err)
 		return 1
 	}
-	// Check only. The development server never migrates.
-	if err := pool.Check(ctx); err != nil {
-		fmt.Fprintf(os.Stderr, "not ready: %v\n", err)
-		return 1
-	}
+	defer closeStore()
 
-	svc := admission.NewService(admission.NewPGStore(pool))
+	svc := admission.NewService(admissionStore)
 	mux := http.NewServeMux()
 	// The verifier is injected explicitly here: every request is authenticated
 	// as the fixed development principal. No other entry point does this, and
@@ -172,6 +161,41 @@ func handleSyntheticChat(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(syntheticHeader, syntheticValue)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(payload)
+}
+
+// openStore selects the admission store. With VERA_ROUTER_PG_DSN set, the
+// PostgreSQL backend is connected and readiness-checked exactly as before (the
+// development server never migrates). With it unset, the single-user SQLite
+// bootstrap store is opened, creating the file and schema on first use.
+func openStore(ctx context.Context) (admission.Store, func(), error) {
+	dsn := os.Getenv(dsnEnv)
+	if dsn == "" {
+		path := os.Getenv(sqlitePathEnv)
+		if path == "" {
+			path = sqlitestore.DefaultFileName
+		}
+		st, err := sqlitestore.Open(path)
+		if err != nil {
+			return nil, nil, err
+		}
+		log.Printf("%s (file: %s)", sqlitestore.StatusLine, st.Path())
+		return st, func() { _ = st.Close() }, nil
+	}
+
+	pool, err := pgstore.NewPool(dsn)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid config: %w", err)
+	}
+	if err := pool.Connect(ctx); err != nil {
+		pool.Close()
+		return nil, nil, fmt.Errorf("connect: %w", err)
+	}
+	// Check only. The development server never migrates.
+	if err := pool.Check(ctx); err != nil {
+		pool.Close()
+		return nil, nil, fmt.Errorf("not ready: %w", err)
+	}
+	return pgstore.NewAdmissionStore(pool), pool.Close, nil
 }
 
 // requireLoopback accepts only a loopback IP listen address. A hostname is

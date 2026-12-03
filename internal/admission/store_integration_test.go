@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
-package admission
+package admission_test
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"os"
 	"sync"
 	"testing"
 
+	"github.com/VERA-Toolkit/VERA-Router/internal/admission"
 	"github.com/VERA-Toolkit/VERA-Router/internal/pgstore"
 )
 
@@ -22,7 +25,7 @@ func testPGPool(t *testing.T) *pgstore.Pool {
 	t.Helper()
 	dsn := os.Getenv(pgDSNEnv)
 	if dsn == "" {
-		t.Skipf("%s is not set; skipping PostgreSQL integration test", pgDSNEnv)
+		t.Skipf("SKIP (PostgreSQL admission integration): %s is not set; real PostgreSQL behavior is NOT verified by this run", pgDSNEnv)
 	}
 	p, err := pgstore.NewPool(dsn)
 	if err != nil {
@@ -42,18 +45,27 @@ func testPGPool(t *testing.T) *pgstore.Pool {
 	return p
 }
 
-// testCall returns a call identity unique to this test run.
-func testCall(t *testing.T) Call {
+const protocolOpenAIChat = "openai-chat"
+
+// testUUID returns a random RFC 4122 version-4 UUID as canonical text.
+func testUUID(t *testing.T) string {
 	t.Helper()
-	generation, err := newUUIDv4()
-	if err != nil {
-		t.Fatalf("newUUIDv4: %v", err)
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		t.Fatalf("random uuid: %v", err)
 	}
-	callID, err := newUUIDv4()
-	if err != nil {
-		t.Fatalf("newUUIDv4: %v", err)
-	}
-	return Call{Namespace: "it-managed-" + generation, Generation: generation, CallID: callID}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	h := hex.EncodeToString(b[:])
+	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
+}
+
+// testCall returns a call identity unique to this test run.
+func testCall(t *testing.T) admission.Call {
+	t.Helper()
+	generation := testUUID(t)
+	callID := testUUID(t)
+	return admission.Call{Namespace: "it-managed-" + generation, Generation: generation, CallID: callID}
 }
 
 // deleteCalls removes only rows this package created; it never drops schema,
@@ -71,7 +83,7 @@ func deleteCalls(t *testing.T, pool *pgstore.Pool, namespace string) {
 	}
 }
 
-func countRows(t *testing.T, pool *pgstore.Pool, call Call) int {
+func countRows(t *testing.T, pool *pgstore.Pool, call admission.Call) int {
 	t.Helper()
 	ctx := context.Background()
 	conn, err := pool.Acquire(ctx)
@@ -88,12 +100,12 @@ func countRows(t *testing.T, pool *pgstore.Pool, call Call) int {
 	return n
 }
 
-func startRequestFor(call Call, content string) StartRequest {
-	return StartRequest{
+func startRequestFor(call admission.Call, content string) admission.StartRequest {
+	return admission.StartRequest{
 		Call:     call,
 		Protocol: protocolOpenAIChat,
 		Request:  []byte(content),
-		Binding: Binding{
+		Binding: admission.Binding{
 			ResponsibilityRef:      "test-responsibility",
 			ResourceArrangementRef: "test-arrangement",
 			AssemblyRef:            "test-assembly",
@@ -204,7 +216,7 @@ func TestPGAdmitIsIdempotentAndContentBound(t *testing.T) {
 	call := testCall(t)
 	t.Cleanup(func() { deleteCalls(t, pool, call.Namespace) })
 
-	svc := NewService(NewPGStore(pool))
+	svc := admission.NewService(pgstore.NewAdmissionStore(pool))
 	ctx := context.Background()
 	req := startRequestFor(call, `{"model":"m","messages":[{"role":"user","content":"a"}]}`)
 
@@ -212,7 +224,7 @@ func TestPGAdmitIsIdempotentAndContentBound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first Admit: %v", err)
 	}
-	if first.Admission != AdmissionNew {
+	if first.Admission != admission.AdmissionNew {
 		t.Fatalf("first admission = %q; want new", first.Admission)
 	}
 
@@ -220,7 +232,7 @@ func TestPGAdmitIsIdempotentAndContentBound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second Admit: %v", err)
 	}
-	if second.Admission != AdmissionExisting {
+	if second.Admission != admission.AdmissionExisting {
 		t.Fatalf("second admission = %q; want existing", second.Admission)
 	}
 	if second.Receipt.ReceiptID != first.Receipt.ReceiptID {
@@ -235,10 +247,10 @@ func TestPGAdmitIsIdempotentAndContentBound(t *testing.T) {
 
 	// Same identity, different content: explicit conflict, stored fact intact.
 	changed := startRequestFor(call, `{"model":"m","messages":[{"role":"user","content":"b"}]}`)
-	if _, err := svc.Admit(ctx, changed); !errors.Is(err, ErrBindingConflict) {
-		t.Fatalf("Admit with changed content = %v; want ErrBindingConflict", err)
+	if _, err := svc.Admit(ctx, changed); !errors.Is(err, admission.ErrBindingConflict) {
+		t.Fatalf("Admit with changed content = %v; want admission.ErrBindingConflict", err)
 	}
-	lookup, err := svc.Lookup(ctx, LookupRequest{Call: call, View: "summary"})
+	lookup, err := svc.Lookup(ctx, admission.LookupRequest{Call: call, View: "summary"})
 	if err != nil {
 		t.Fatalf("Lookup: %v", err)
 	}
@@ -258,13 +270,13 @@ func TestPGConcurrentAdmitSameIdentityYieldsOneRow(t *testing.T) {
 	call := testCall(t)
 	t.Cleanup(func() { deleteCalls(t, pool, call.Namespace) })
 
-	svc := NewService(NewPGStore(pool))
+	svc := admission.NewService(pgstore.NewAdmissionStore(pool))
 	ctx := context.Background()
 	req := startRequestFor(call, `{"model":"m","messages":[{"role":"user","content":"concurrent"}]}`)
 
 	const workers = 8
 	var wg sync.WaitGroup
-	results := make([]AdmitResult, workers)
+	results := make([]admission.AdmitResult, workers)
 	errs := make([]error, workers)
 	start := make(chan struct{})
 	for i := 0; i < workers; i++ {
@@ -284,7 +296,7 @@ func TestPGConcurrentAdmitSameIdentityYieldsOneRow(t *testing.T) {
 		if errs[i] != nil {
 			t.Fatalf("worker %d: %v", i, errs[i])
 		}
-		if results[i].Admission == AdmissionNew {
+		if results[i].Admission == admission.AdmissionNew {
 			newCount++
 		}
 		if receiptID == "" {
@@ -308,7 +320,7 @@ func TestPGAdmissionSurvivesPoolReconnect(t *testing.T) {
 	call := testCall(t)
 	t.Cleanup(func() { deleteCalls(t, pool, call.Namespace) })
 
-	svc := NewService(NewPGStore(pool))
+	svc := admission.NewService(pgstore.NewAdmissionStore(pool))
 	ctx := context.Background()
 	admitted, err := svc.Admit(ctx, startRequestFor(call, `{"model":"m"}`))
 	if err != nil {
@@ -318,7 +330,7 @@ func TestPGAdmissionSurvivesPoolReconnect(t *testing.T) {
 	// A separate pool observes the committed row: the receipt is durable, not
 	// process memory.
 	other := testPGPool(t)
-	lookup, err := NewService(NewPGStore(other)).Lookup(ctx, LookupRequest{Call: call, View: "summary"})
+	lookup, err := admission.NewService(pgstore.NewAdmissionStore(other)).Lookup(ctx, admission.LookupRequest{Call: call, View: "summary"})
 	if err != nil {
 		t.Fatalf("Lookup through a second pool: %v", err)
 	}
@@ -335,7 +347,7 @@ func TestPGLookupMissIsNotAFailure(t *testing.T) {
 	call := testCall(t)
 	t.Cleanup(func() { deleteCalls(t, pool, call.Namespace) })
 
-	lookup, err := NewService(NewPGStore(pool)).Lookup(context.Background(), LookupRequest{Call: call, View: "summary"})
+	lookup, err := admission.NewService(pgstore.NewAdmissionStore(pool)).Lookup(context.Background(), admission.LookupRequest{Call: call, View: "summary"})
 	if err != nil {
 		t.Fatalf("Lookup = %v; want nil for a miss", err)
 	}

@@ -28,6 +28,13 @@ const maxToolCallsPerChoice = 256
 // (usage=null); Truncated means it ended without [DONE]; Incomplete means it
 // ended with [DONE] but no finish_reason; Failed means a provider error event
 // or a local decode failure.
+// DeltaFunc receives one assistant content fragment as it is decoded. It is
+// called in stream order while the underlying reader is still being consumed,
+// so returning an error aborts the read; the returned StreamResult is then
+// StreamFailed with that error. The full assembled Response is only
+// authoritative when the status is StreamCompleted.
+type DeltaFunc func(delta string) error
+
 type StreamStatus int
 
 const (
@@ -49,10 +56,25 @@ type StreamResult struct {
 // them into one Response. Argument fragments are concatenated by tool call
 // index without being parsed or executed; a partial JSON fragment never
 // becomes a completed call.
+// DecodeStreamWithDelta is DecodeStream plus a per-fragment callback. The
+// callback observes assistant content increments; it never sees tool-call
+// argument fragments, usage, or provider errors. A non-nil callback error
+// aborts the stream and is reported as StreamFailed.
+func DecodeStreamWithDelta(r io.Reader, onDelta DeltaFunc) *StreamResult {
+	return decodeStream(r, onDelta)
+}
+
+// DecodeStream assembles an SSE stream of Chat Completions chunks into one
+// response.
 func DecodeStream(r io.Reader) *StreamResult {
+	return decodeStream(r, nil)
+}
+
+func decodeStream(r io.Reader, onDelta DeltaFunc) *StreamResult {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), maxStreamLineBytes)
 	a := newAssembler()
+	a.onDelta = onDelta
 	var data []string
 
 	flush := func() error {
@@ -112,6 +134,7 @@ type assembler struct {
 	usage   *Usage
 	done    bool
 	failed  error
+	onDelta DeltaFunc
 }
 
 type choiceBuilder struct {
@@ -225,6 +248,11 @@ func (a *assembler) merge(ch *streamChunk) error {
 			return err
 		}
 		cb.content.WriteString(cc.Delta.Content)
+		if cc.Delta.Content != "" && a.onDelta != nil {
+			if err := a.onDelta(cc.Delta.Content); err != nil {
+				return err
+			}
+		}
 		for _, tc := range cc.Delta.ToolCalls {
 			if err := cb.mergeToolCall(tc); err != nil {
 				return err

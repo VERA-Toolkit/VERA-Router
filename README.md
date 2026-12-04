@@ -9,14 +9,17 @@ compatibility check under `internal/pgstore`, a store seam for managed-call
 admission under `internal/admission` with a PostgreSQL implementation and a
 single-user SQLite bootstrap backend under `internal/sqlitestore`, the
 managed-call v1 `start` (P1 admission) and `lookup` operations under
-`internal/admission`, the Chat Completions codec under `internal/deepseek`, and a
+`internal/admission`, the Chat Completions codec under `internal/deepseek`, a
+development-only minimal real model chain under `internal/modelchain`, and a
 development-only HTTP entry point under `cmd/vera-router-dev`.
 
 This is a deliberately partial, non-security slice. It stores no subject or
-scope, computes no keyed request fingerprint, performs no ownership or
-existence-trimming check, and never contacts a provider. Observe, ack, cost,
-dispatch, generation control and terminal facts are not implemented, and the
-frozen persistence contracts for them are unchanged and unproven here.
+scope, computes no keyed request fingerprint, and performs no ownership or
+existence-trimming check. Provider dispatch exists only in the development-only
+managed model chain and is disabled unless the fixed local configuration is
+complete. Observe cursor/ack, cost settlement, budget, generation control and
+durable dispatch/terminal facts are not implemented, and the frozen persistence
+contracts for them are unchanged and unproven here.
 
 A P1 receipt is not evidence that a provider ran and not a cost fact: it records
 only that the Router durably admitted the logical call once.
@@ -150,6 +153,72 @@ fingerprint.
 existence trimming, cost facts and provider dispatch are not implemented. The
 wire codes for those paths are not emitted.
 
+## Managed model chain (development-only)
+
+`internal/modelchain` adds the minimal real model chain on the managed-call
+surface: after a call has been admitted, the Router sends the admitted original
+request bytes to DeepSeek Chat Completions, projects the provider stream as
+VERA-owned SSE events, and offers a minimal Stop. It claims nothing beyond that
+slice: no production subject/ownership, keyed fingerprint, generation control,
+observe cursor/ack, durable terminal facts, budget or cost settlement.
+
+Two operations are registered next to the managed-call surface. They are **not**
+part of the frozen managed-call v1 wire and there is deliberately no
+`/chat/completions` route:
+
+- `POST /vera/managed/v1/calls/dispatch` re-submits the same start envelope
+  (version, call, protocol, `request_b64`, binding, deadline) that was used for
+  admission. The Router:
+  1. strictly decodes the envelope and looks up the committed P1 row;
+  2. rejects an unadmitted call or any content that does not match the admitted
+     digest, with zero upstream sends;
+  3. allows exactly one dispatch per call: a concurrent or repeat dispatch is
+     rejected and creates no second attempt;
+  4. rejects the affected action when the credential, model or fixed local price
+     configuration is incomplete, with zero upstream sends;
+  5. validates the admitted bytes as a dispatchable Chat Completions request for
+     the fixed local model (streaming, stream usage and explicit thinking
+     `disabled` are required) and then sends **those exact bytes, verbatim** to
+     the provider. The Router does not re-marshal the request.
+  The response is `text/event-stream` of VERA-owned events:
+  `call.started`, `content.delta`, then exactly one terminal event
+  `call.completed`, `call.failed` or `call.interrupted`. The provider's raw SSE
+  frames, error envelopes and credentials are never forwarded. A completed event
+  reports the provider's real usage (when present) and a clearly labelled local
+  `local_price_estimate` (`settled:false`); the `cost` knowledge axis stays
+  `pending` or `unknown`, never `confirmed`.
+- `POST /vera/managed/v1/calls/stop` cancels an in-flight upstream request for
+  one call. It returns `202 stop_requested` when the cancel was accepted (it does
+  not claim the provider stopped), `200 already_finished` with the recorded
+  terminal knowledge when the call already finished, and `200 unknown` otherwise.
+  A completed call is never rewritten as stopped, and no cost is settled.
+
+Fixed local configuration is read from the process environment per dispatch; a
+missing item rejects the affected action before any provider request is sent and
+the error names only the variable, never its value:
+
+| Variable | Required | Meaning |
+|---|---|---|
+| `VERA_ROUTER_DEEPSEEK_API_KEY` | yes | provider credential (never logged or echoed) |
+| `VERA_ROUTER_DEEPSEEK_MODEL` | yes | the single fixed local model; the admitted request model must match it |
+| `VERA_ROUTER_DEEPSEEK_BASE_URL` | no | provider root; defaults to `https://api.deepseek.com` |
+| `VERA_ROUTER_PRICE_INPUT_MICRO_USD_PER_MTOKEN` | yes | fixed local input price, integer micro-USD per 1M tokens, > 0 |
+| `VERA_ROUTER_PRICE_OUTPUT_MICRO_USD_PER_MTOKEN` | yes | fixed local output price, integer micro-USD per 1M tokens, > 0 |
+
+Dispatch state (single-flight slots and terminal outcomes used by Stop) is
+process-local. After a restart, Stop honestly reports an unknown call instead of
+inventing terminal facts; P1 admission itself remains durable in PostgreSQL.
+
+Repeatable tests use an injected fake provider that covers the normal stream,
+truncation, provider failure, Stop cancellation and the zero-send configuration
+gate. A real DeepSeek call additionally needs a credential injected into the
+process environment; the empty configuration is rejected, so no test in this
+repository contacts a provider on its own. To exercise a real call manually,
+start the development entry point with the five variables set and post the same
+start envelope to `/calls` and then `/calls/dispatch`; the streamed
+`call.completed` event is the evidence. Do not commit credentials or the captured
+request.
+
 ## Development entry point
 
 `cmd/vera-router-dev` is the only HTTP wiring in this repository and it is
@@ -165,6 +234,9 @@ development-only:
 - Startup calls `Check` only. Migrating stays an explicit maintenance action.
   Without `VERA_ROUTER_PG_DSN` the entry point serves from the SQLite bootstrap
   store instead (see above).
+- The managed model chain is wired here with the fixed local configuration read
+  from the environment. Without a complete configuration the entry point still
+  serves admission and lookup; dispatch rejects before any provider send.
 
 ```sh
 VERA_ROUTER_PG_DSN='postgres://user@127.0.0.1:PORT/vera_router_it?sslmode=disable' \
@@ -197,6 +269,9 @@ request to a provider.
   ignored for forward compatibility; unknown completion-semantic enum values
   (such as an unrecognized finish reason) are rejected, never reported as
   success.
+- `DecodeRequest` strictly decodes a request (unknown fields and trailing data
+  are rejected) so the dispatch path can validate the caller's original bytes
+  without re-encoding them.
 - `DecodeStream` assembles an SSE stream into one response. Tool-call argument
   fragments are concatenated by index without being parsed or executed, so a
   partial fragment never becomes a completed call. Choice and tool-call indexes
@@ -204,7 +279,9 @@ request to a provider.
   of driving collection growth. A finished stream with no
   usage (`usage=null`), a stream truncated before `[DONE]`, a stream that
   reaches `[DONE]` without a finish reason, and an explicit provider error are
-  reported as four distinguishable outcomes.
+  reported as four distinguishable outcomes. `DecodeStreamWithDelta` adds a
+  per-fragment content callback used to project the managed stream; the full
+  response is authoritative only when the status is `StreamCompleted`.
 
 Usage reports prompt/completion/total tokens plus the documented prompt-cache
 `cached_tokens` detail. Prompt cache hit/miss usage fields are not yet modeled
@@ -220,6 +297,9 @@ one adaptation point (`internal/deepseek/provider.go`) and nowhere else.
 - `cmd/vera-router-maintain/`: explicit schema maintenance and readiness check.
 - `internal/admission/`: managed-call v1 start (P1 admission) and lookup.
 - `internal/deepseek/`: Chat Completions request/response/SSE codec.
+- `internal/modelchain/`: development-only minimal real model chain: fixed
+  local configuration gate, original-bytes dispatch, SSE content projection and
+  minimal Stop. Process-local dispatch state; no durable terminal facts.
 - `internal/devstub/`: deterministic synthetic Chat Completions response for
   codec wiring only.
 - `internal/pgstore/`: PostgreSQL pool ownership, format conversion,

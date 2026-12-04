@@ -3,8 +3,10 @@
 package deepseek
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 )
 
 // EncodeRequest validates r and marshals it to JSON. The output contains only
@@ -32,6 +34,33 @@ func DecodeResponse(data []byte) (*Response, error) {
 		return nil, err
 	}
 	return &resp, nil
+}
+
+// DecodeRequest strictly decodes a Chat Completions request. Unknown fields are
+// rejected: the managed dispatch path sends the caller's original bytes
+// verbatim, so the Router must know that the bytes contain only fields it has
+// verified and priced. A provider error envelope is refused as an error, not
+// treated as a request.
+func DecodeRequest(data []byte) (*Request, error) {
+	if err := rejectDuplicateJSONKeys(data); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrMalformed, err)
+	}
+	if err := providerError(data); err != nil {
+		return nil, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var r Request
+	if err := dec.Decode(&r); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrMalformed, err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, fmt.Errorf("%w: trailing data after request", ErrMalformed)
+	}
+	if err := r.Validate(); err != nil {
+		return nil, err
+	}
+	return &r, nil
 }
 
 // providerError returns the provider error if data is an error envelope, or

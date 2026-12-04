@@ -4,6 +4,7 @@ package deepseek
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -179,5 +180,99 @@ func TestDecodeStreamFragmentedInput(t *testing.T) {
 	}
 	if !reflect.DeepEqual(res.Response, want) {
 		t.Fatalf("assembled != non-stream")
+	}
+}
+
+// choiceChunk renders one chunk that touches choice index and finishes it.
+func choiceChunk(index int, content string) string {
+	return fmt.Sprintf(
+		`{"id":"c1","object":"chat.completion.chunk","created":1,"model":"deepseek-flash","choices":[{"index":%d,"delta":{"content":%q},"finish_reason":"stop"}]}`,
+		index, content)
+}
+
+// toolCallChunk renders one chunk that touches tool call index on choice 0.
+func toolCallChunk(index int) string {
+	return fmt.Sprintf(
+		`{"id":"c1","object":"chat.completion.chunk","created":1,"model":"deepseek-flash","choices":[{"index":0,"delta":{"tool_calls":[{"index":%d,"id":"call_%d","type":"function","function":{"name":"read_file","arguments":"{}"}}]},"finish_reason":null}]}`,
+		index, index)
+}
+
+func TestDecodeStreamKeepsInRangeChoiceOrder(t *testing.T) {
+	// Legal indexes assemble in index order even when chunks arrive out of
+	// order; the bound must not change the shape of a normal 0..N stream.
+	body := sse(choiceChunk(2, "c"), choiceChunk(0, "a"), choiceChunk(1, "b"), "[DONE]")
+	res := DecodeStream(strings.NewReader(body))
+	if res.Status != StreamCompleted || res.Err != nil {
+		t.Fatalf("status=%v err=%v", res.Status, res.Err)
+	}
+	want := []string{"a", "b", "c"}
+	if len(res.Response.Choices) != len(want) {
+		t.Fatalf("choices = %d, want %d", len(res.Response.Choices), len(want))
+	}
+	for i, content := range want {
+		got := res.Response.Choices[i]
+		if got.Index != i || got.Message.Content != content {
+			t.Fatalf("choice %d = %+v, want index=%d content=%q", i, got, i, content)
+		}
+	}
+}
+
+func TestDecodeStreamAcceptsLargestInRangeIndexes(t *testing.T) {
+	t.Run("choice", func(t *testing.T) {
+		res := DecodeStream(strings.NewReader(sse(choiceChunk(maxChoicesPerResponse-1, "ok"), "[DONE]")))
+		if res.Status != StreamCompleted || res.Err != nil {
+			t.Fatalf("status=%v err=%v", res.Status, res.Err)
+		}
+		if len(res.Response.Choices) != 1 || res.Response.Choices[0].Index != maxChoicesPerResponse-1 {
+			t.Fatalf("choices = %+v", res.Response.Choices)
+		}
+	})
+	t.Run("tool_call", func(t *testing.T) {
+		done := `{"id":"c1","object":"chat.completion.chunk","created":1,"model":"deepseek-flash","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`
+		body := sse(toolCallChunk(maxToolCallsPerChoice-1), done, "[DONE]")
+		res := DecodeStream(strings.NewReader(body))
+		if res.Status != StreamCompleted || res.Err != nil {
+			t.Fatalf("status=%v err=%v", res.Status, res.Err)
+		}
+		calls := res.Response.Choices[0].Message.ToolCalls
+		if len(calls) != 1 || calls[0].ID != fmt.Sprintf("call_%d", maxToolCallsPerChoice-1) {
+			t.Fatalf("tool_calls = %+v", calls)
+		}
+	})
+}
+
+func TestDecodeStreamRejectsOutOfRangeChoiceIndex(t *testing.T) {
+	for _, idx := range []int{maxChoicesPerResponse, 1 << 30} {
+		t.Run(fmt.Sprintf("index_%d", idx), func(t *testing.T) {
+			res := DecodeStream(strings.NewReader(sse(choiceChunk(idx, "x"), "[DONE]")))
+			if res.Status != StreamFailed {
+				t.Fatalf("status = %v, want failed", res.Status)
+			}
+			if !errors.Is(res.Err, ErrMalformed) {
+				t.Fatalf("err = %v, want ErrMalformed", res.Err)
+			}
+			errText := res.Err.Error()
+			if !strings.Contains(errText, "choice index") || !strings.Contains(errText, "exceeds limit") {
+				t.Fatalf("err = %q, want a readable choice index bound error", errText)
+			}
+		})
+	}
+}
+
+func TestDecodeStreamRejectsOutOfRangeToolCallIndex(t *testing.T) {
+	for _, idx := range []int{maxToolCallsPerChoice, 1 << 30} {
+		t.Run(fmt.Sprintf("index_%d", idx), func(t *testing.T) {
+			res := DecodeStream(strings.NewReader(sse(toolCallChunk(idx), "[DONE]")))
+			if res.Status != StreamFailed {
+				t.Fatalf("status = %v, want failed", res.Status)
+			}
+			if !errors.Is(res.Err, ErrMalformed) {
+				t.Fatalf("err = %v, want ErrMalformed", res.Err)
+			}
+			errText := res.Err.Error()
+			if !strings.Contains(errText, "tool call index") || !strings.Contains(errText, "exceeds limit") {
+				t.Fatalf("err = %q, want a readable tool call index bound error", errText)
+			}
+		})
 	}
 }

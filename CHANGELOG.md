@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Bound the index-driven choice and tool-call collections in the
+  `internal/deepseek` SSE decoder: an out-of-range index now fails the stream as
+  `ErrMalformed` instead of driving unbounded allocation.
 - Add a single-user SQLite bootstrap backend (`internal/sqlitestore`) for the
   admission store seam. Set `VERA_ROUTER_SQLITE_PATH` to choose the file (default
   `./vera-router.db`); the bootstrap schema is created on first open.

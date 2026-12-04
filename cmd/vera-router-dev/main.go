@@ -14,6 +14,12 @@
 //
 // The development identity verifier is injected here and nowhere else: the
 // admission package's default construction remains fail-closed.
+//
+// The managed model chain (internal/modelchain) is wired here too: provider
+// dispatch is reachable only through the managed /vera/managed/v1/ dispatch
+// operation and only when the fixed local configuration is complete. There is
+// no /chat/completions route. Without a complete configuration the entry point
+// still admits and looks up calls; dispatch rejects before any provider send.
 package main
 
 import (
@@ -32,6 +38,7 @@ import (
 	"github.com/VERA-Toolkit/VERA-Router/internal/admission"
 	"github.com/VERA-Toolkit/VERA-Router/internal/deepseek"
 	"github.com/VERA-Toolkit/VERA-Router/internal/devstub"
+	"github.com/VERA-Toolkit/VERA-Router/internal/modelchain"
 	"github.com/VERA-Toolkit/VERA-Router/internal/pgstore"
 	"github.com/VERA-Toolkit/VERA-Router/internal/sqlitestore"
 )
@@ -90,13 +97,14 @@ func run(args []string) int {
 	}
 	defer closeStore()
 
-	svc := admission.NewService(admissionStore)
-	mux := http.NewServeMux()
-	// The verifier is injected explicitly here: every request is authenticated
-	// as the fixed development principal. No other entry point does this, and
-	// the admission package default still rejects every request.
-	mux.Handle("/vera/managed/v1/", admission.NewHandler(svc, devIdentity))
-	mux.HandleFunc("POST "+syntheticPath, handleSyntheticChat)
+	admissionSvc := admission.NewService(admissionStore)
+	chainSvc := newModelChainService(admissionStore)
+	mux := buildMux(admissionSvc, chainSvc)
+	if cfg, err := modelchain.LoadConfig(os.Getenv); err != nil {
+		log.Printf("model chain: provider dispatch unavailable (%v)", err)
+	} else {
+		log.Printf("model chain: fixed local model %q; provider dispatch on %s", cfg.Model, modelchain.DispatchPath)
+	}
 
 	srv := &http.Server{
 		Addr:              *addr,
@@ -109,6 +117,33 @@ func run(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// buildMux assembles the development entry point. The admission subtree serves
+// start/lookup; the model-chain operations are registered as more specific
+// patterns on the same managed surface. No generic Chat Completions route is
+// added.
+func buildMux(admissionSvc *admission.Service, chainSvc *modelchain.Service) *http.ServeMux {
+	mux := http.NewServeMux()
+	// The verifier is injected explicitly here: every request is authenticated
+	// as the fixed development principal. No other entry point does this, and
+	// the admission package default still rejects every request.
+	mux.Handle("/vera/managed/v1/", admission.NewHandler(admissionSvc, devIdentity))
+	modelchain.Register(mux, chainSvc, devIdentity)
+	mux.HandleFunc("POST "+syntheticPath, handleSyntheticChat)
+	return mux
+}
+
+// newModelChainService wires the fixed local configuration from the process
+// environment and the one production provider sender. Configuration is read per
+// dispatch, so a missing credential, model or price rejects the affected action
+// without stopping the admission service.
+func newModelChainService(store admission.Store) *modelchain.Service {
+	return modelchain.NewService(store, func() (modelchain.Config, error) {
+		return modelchain.LoadConfig(os.Getenv)
+	}, func(cfg modelchain.Config) modelchain.Sender {
+		return modelchain.NewHTTPSender(cfg)
+	})
 }
 
 // devIdentity is the development-only identity verifier. It authenticates every

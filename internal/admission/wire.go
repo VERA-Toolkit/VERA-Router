@@ -426,3 +426,38 @@ func knowledgeAllUnknown() knowledgeJSON {
 		Cost:     knowledgeUnknown,
 	}
 }
+
+// ParseStartRequest strictly decodes a managed-call start envelope. It is
+// exported for the development-only model-chain entry point, which re-submits
+// the same envelope to prove it carries the exact admitted bytes; both paths
+// share one strict decoder so they cannot drift.
+func ParseStartRequest(data []byte) (StartRequest, error) {
+	return decodeStartRequest(data)
+}
+
+// ParseCall strictly decodes one managed-call identity object. The
+// development-only stop operation shares the wire identity shape with start.
+func ParseCall(data []byte) (Call, error) {
+	var w callJSON
+	if err := decodeEnvelope(data, &w); err != nil {
+		return Call{}, err
+	}
+	return validateCall(w)
+}
+
+// ContentDigest returns the internal content digest of a start request. It is
+// exported so the development dispatch path can compare re-submitted bytes
+// against the committed admission without re-implementing the digest.
+func ContentDigest(req StartRequest) [32]byte {
+	return contentSHA256(req)
+}
+
+// EnvelopeStatus maps a wire decode rejection to its HTTP status.
+func EnvelopeStatus(err error) int {
+	return envelopeStatus(err)
+}
+
+// EnvelopeCode returns the closed wire error code for a wire decode rejection.
+func EnvelopeCode(err error) string {
+	return envelopeCode(err)
+}

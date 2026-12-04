@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Add `internal/modelchain`: the development-only minimal real model chain.
+  After P1 admission, `POST /vera/managed/v1/calls/dispatch` validates the
+  re-submitted start envelope, verifies it matches the admitted content, allows
+  exactly one dispatch, gates on the fixed local credential/model/price
+  configuration (zero upstream sends on any rejection) and sends the admitted
+  original request bytes verbatim to DeepSeek Chat Completions. The provider
+  stream is projected as VERA-owned `call.started`/`content.delta`/`call.*`
+  SSE events; usage is reported, cost stays unsettled and a local price estimate
+  is explicitly marked unsettled. No `/chat/completions` bypass is added.
+- Add `POST /vera/managed/v1/calls/stop`: minimal Stop that cancels the
+  in-flight upstream request, reports `stop_requested`/`already_finished`/
+  `unknown` without claiming provider stop or settling cost, and never rewrites
+  a completed call.
+- Add `deepseek.DecodeRequest` (strict request decode) and
+  `deepseek.DecodeStreamWithDelta` (incremental content callback) for the
+  managed model chain.
 - Bound the index-driven choice and tool-call collections in the
   `internal/deepseek` SSE decoder: an out-of-range index now fails the stream as
   `ErrMalformed` instead of driving unbounded allocation.

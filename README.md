@@ -199,7 +199,9 @@ request to a provider.
   success.
 - `DecodeStream` assembles an SSE stream into one response. Tool-call argument
   fragments are concatenated by index without being parsed or executed, so a
-  partial fragment never becomes a completed call. A finished stream with no
+  partial fragment never becomes a completed call. Choice and tool-call indexes
+  are bounded: an out-of-range index fails the stream as `ErrMalformed` instead
+  of driving collection growth. A finished stream with no
   usage (`usage=null`), a stream truncated before `[DONE]`, a stream that
   reaches `[DONE]` without a finish reason, and an explicit provider error are
   reported as four distinguishable outcomes.

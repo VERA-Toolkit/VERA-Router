@@ -13,6 +13,16 @@ import (
 // maxStreamLineBytes bounds a single SSE line; longer lines are rejected.
 const maxStreamLineBytes = 1 << 20
 
+// maxChoicesPerResponse bounds the choice index an SSE chunk may reference.
+// The index drives collection growth, so an unbounded value would let a
+// provider force a huge allocation from a tiny payload. This codec never asks
+// for more than the default single choice, so this is generous headroom.
+const maxChoicesPerResponse = 8
+
+// maxToolCallsPerChoice bounds the tool call index within one choice for the
+// same reason as maxChoicesPerResponse.
+const maxToolCallsPerChoice = 256
+
 // StreamStatus classifies the terminal outcome of a decoded stream. Completed
 // with Response.Usage == nil means the stream finished and reported no usage
 // (usage=null); Truncated means it ended without [DONE]; Incomplete means it
@@ -248,6 +258,10 @@ func (a *assembler) choice(idx int) (*choiceBuilder, error) {
 	if idx < 0 {
 		return nil, fmt.Errorf("%w: negative choice index", ErrMalformed)
 	}
+	if idx >= maxChoicesPerResponse {
+		return nil, fmt.Errorf("%w: choice index %d exceeds limit %d",
+			ErrMalformed, idx, maxChoicesPerResponse)
+	}
 	for len(a.choices) <= idx {
 		a.choices = append(a.choices, &choiceBuilder{index: len(a.choices)})
 	}
@@ -257,6 +271,10 @@ func (a *assembler) choice(idx int) (*choiceBuilder, error) {
 func (cb *choiceBuilder) mergeToolCall(tc streamToolCall) error {
 	if tc.Index < 0 {
 		return fmt.Errorf("%w: negative tool call index", ErrMalformed)
+	}
+	if tc.Index >= maxToolCallsPerChoice {
+		return fmt.Errorf("%w: tool call index %d exceeds limit %d",
+			ErrMalformed, tc.Index, maxToolCallsPerChoice)
 	}
 	if tc.Type != "" && tc.Type != ToolTypeFunction {
 		return fmt.Errorf("%w: tool call type %q", ErrUnsupported, tc.Type)

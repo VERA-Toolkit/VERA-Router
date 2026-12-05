@@ -136,7 +136,7 @@ func TestDispatchStreamsSSEAndCompletedEvent(t *testing.T) {
 	svc, store, sender := newServiceHarness(t, testConfig(), nil)
 	req := testStartRequest(t, testCall(t), validRequestBytes(t))
 	store.put(req)
-	sender.action = func(_ context.Context, _ []byte, onDelta deepseek.DeltaFunc) *deepseek.StreamResult {
+	sender.action = func(_ context.Context, _ []byte, onDelta deepseek.DeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult {
 		_ = onDelta("Hel")
 		_ = onDelta("lo")
 		return &deepseek.StreamResult{
@@ -167,11 +167,56 @@ func TestDispatchStreamsSSEAndCompletedEvent(t *testing.T) {
 	if strings.Contains(wire, testSecret) {
 		t.Fatal("the SSE projection contains a configured value")
 	}
+	if strings.Contains(wire, "event: tool_call.delta") {
+		t.Fatalf("a text-only dispatch projected a tool call event:\n%s", wire)
+	}
 	if !strings.Contains(wire, "\"settled\":false") {
 		t.Fatalf("completed event does not mark the local estimate unsettled:\n%s", wire)
 	}
 	if sender.callCount() != 1 {
 		t.Fatalf("provider calls = %d; want 1", sender.callCount())
+	}
+}
+
+// TestDispatchProjectsToolCallFragmentsOverSSE covers AC1 over the HTTP SSE
+// projection: the frozen tool_call payload names index/tool_call_id/name/
+// arguments and never carries an execution result.
+func TestDispatchProjectsToolCallFragmentsOverSSE(t *testing.T) {
+	svc, store, sender := newServiceHarness(t, testConfig(), nil)
+	req := testStartRequest(t, testCall(t), validRequestBytes(t))
+	store.put(req)
+	sender.action = func(_ context.Context, _ []byte, _ deepseek.DeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult {
+		_ = onToolCall(deepseek.ToolCallDelta{Index: 0, ID: "call_a", Type: deepseek.ToolTypeFunction, Name: "read_file"})
+		_ = onToolCall(deepseek.ToolCallDelta{Index: 0, Arguments: `{"path":"a`})
+		_ = onToolCall(deepseek.ToolCallDelta{Index: 0, Arguments: `.txt"}`})
+		return &deepseek.StreamResult{
+			Status: deepseek.StreamCompleted,
+			Response: completedToolCallResponse("",
+				deepseek.ToolCall{ID: "call_a", Type: deepseek.ToolTypeFunction, Function: deepseek.FunctionCall{Name: "read_file", Arguments: `{"path":"a.txt"}`}},
+			),
+		}
+	}
+	srv := newModelChainServer(t, svc)
+	defer srv.Close()
+
+	resp := postJSON(t, srv.URL+DispatchPath, startEnvelope(t, req))
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read SSE body: %v", err)
+	}
+	wire := string(body)
+	if !strings.Contains(wire, "event: tool_call.delta") {
+		t.Fatalf("SSE body missing the tool-call projection:\n%s", wire)
+	}
+	if !strings.Contains(wire, `"tool_call":{"index":0,"tool_call_id":"call_a","name":"read_file"}`) {
+		t.Fatalf("tool_call payload does not carry the frozen fragment fields:\n%s", wire)
+	}
+	if !strings.Contains(wire, "event: call.completed") {
+		t.Fatalf("SSE body missing the terminal event:\n%s", wire)
+	}
+	if strings.Contains(wire, "executed") || strings.Contains(wire, "tool_result") {
+		t.Fatalf("the projection fabricated an execution result:\n%s", wire)
 	}
 }
 
@@ -206,7 +251,7 @@ func TestDispatchRejectsUnadmittedConflictAndSecondDispatch(t *testing.T) {
 	}
 
 	// First dispatch succeeds; replay is rejected without a second upstream call.
-	sender.action = func(_ context.Context, _ []byte, onDelta deepseek.DeltaFunc) *deepseek.StreamResult {
+	sender.action = func(_ context.Context, _ []byte, onDelta deepseek.DeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult {
 		_ = onDelta("ok")
 		return &deepseek.StreamResult{Status: deepseek.StreamCompleted, Response: completedResponse("ok", nil)}
 	}
@@ -235,7 +280,7 @@ func TestStopOverHTTPCancelsInFlightAndDoesNotFakeCompletion(t *testing.T) {
 
 	started := make(chan struct{})
 	canceled := make(chan struct{})
-	sender.action = func(ctx context.Context, _ []byte, onDelta deepseek.DeltaFunc) *deepseek.StreamResult {
+	sender.action = func(ctx context.Context, _ []byte, onDelta deepseek.DeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult {
 		_ = onDelta("first")
 		close(started)
 		<-ctx.Done()

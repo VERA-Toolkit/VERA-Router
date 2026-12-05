@@ -245,9 +245,24 @@ func (d *Dispatch) Run(emit func(Event) error) {
 		defer cancel()
 	}
 
-	result := d.sender.Stream(ctx, d.request, func(delta string) error {
-		return send(Event{Type: EventContentDelta, Call: d.call, Delta: delta, Knowledge: started})
-	})
+	result := d.sender.Stream(ctx, d.request,
+		func(delta string) error {
+			return send(Event{Type: EventContentDelta, Call: d.call, Delta: delta, Knowledge: started})
+		},
+		func(toolCall deepseek.ToolCallDelta) error {
+			// Project the provider fragment as-is. Nothing is assembled,
+			// parsed or executed here: the consumer aggregates by index and a
+			// partial proposal never becomes a completed call at the Router.
+			return send(Event{
+				Type:              EventToolCallDelta,
+				Call:              d.call,
+				ToolCallIndex:     toolCall.Index,
+				ToolCallID:        toolCall.ID,
+				ToolCallName:      toolCall.Name,
+				ToolCallArguments: toolCall.Arguments,
+				Knowledge:         started,
+			})
+		})
 
 	if emitErr != nil {
 		// The caller is gone or the event sink failed. Record the interruption

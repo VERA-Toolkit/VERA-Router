@@ -142,17 +142,17 @@ type fakeSender struct {
 	mu       sync.Mutex
 	calls    int
 	requests [][]byte
-	action   func(ctx context.Context, request []byte, onDelta deepseek.DeltaFunc) *deepseek.StreamResult
+	action   func(ctx context.Context, request []byte, onDelta deepseek.DeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult
 }
 
-func (f *fakeSender) Stream(ctx context.Context, request []byte, onDelta deepseek.DeltaFunc) *deepseek.StreamResult {
+func (f *fakeSender) Stream(ctx context.Context, request []byte, onDelta deepseek.DeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult {
 	f.mu.Lock()
 	f.calls++
 	f.requests = append(f.requests, append([]byte(nil), request...))
 	action := f.action
 	f.mu.Unlock()
 	if action != nil {
-		return action(ctx, request, onDelta)
+		return action(ctx, request, onDelta, onToolCall)
 	}
 	if err := onDelta("ok"); err != nil {
 		return &deepseek.StreamResult{Status: deepseek.StreamFailed, Err: err}
@@ -178,6 +178,22 @@ func completedResponse(content string, usage *deepseek.Usage) *deepseek.Response
 			FinishReason: deepseek.FinishReasonStop,
 		}},
 		Usage: usage,
+	}
+}
+
+// completedToolCallResponse is the provider's completed response shape for a
+// tool-call turn: one choice, finish_reason=tool_calls and complete calls.
+func completedToolCallResponse(content string, calls ...deepseek.ToolCall) *deepseek.Response {
+	return &deepseek.Response{
+		ID:      "chatcmpl-test",
+		Object:  deepseek.ObjectCompletion,
+		Created: 1,
+		Model:   "deepseek-flash",
+		Choices: []deepseek.Choice{{
+			Index:        0,
+			Message:      deepseek.Message{Role: deepseek.RoleAssistant, Content: content, ToolCalls: calls},
+			FinishReason: deepseek.FinishReasonToolCalls,
+		}},
 	}
 }
 

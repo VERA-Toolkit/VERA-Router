@@ -35,6 +35,22 @@ const maxToolCallsPerChoice = 256
 // authoritative when the status is StreamCompleted.
 type DeltaFunc func(delta string) error
 
+// ToolCallDelta is one provider tool-call fragment in stream order. ID, Type,
+// Name and Arguments are the raw fragments carried by this chunk; any of them
+// may be empty. The codec never parses, completes or executes arguments: a
+// caller receives fragments and decides what a complete proposal means.
+type ToolCallDelta struct {
+	Index     int
+	ID        string
+	Type      string
+	Name      string
+	Arguments string
+}
+
+// ToolCallFunc receives one provider tool-call fragment in stream order.
+// Returning an error aborts the read and is reported as StreamFailed.
+type ToolCallFunc func(toolCall ToolCallDelta) error
+
 type StreamStatus int
 
 const (
@@ -56,25 +72,34 @@ type StreamResult struct {
 // them into one Response. Argument fragments are concatenated by tool call
 // index without being parsed or executed; a partial JSON fragment never
 // becomes a completed call.
-// DecodeStreamWithDelta is DecodeStream plus a per-fragment callback. The
-// callback observes assistant content increments; it never sees tool-call
-// argument fragments, usage, or provider errors. A non-nil callback error
-// aborts the stream and is reported as StreamFailed.
+//
+// DecodeStreamWithDelta is DecodeStream plus a per-fragment content callback.
+// DecodeStreamWithCallbacks adds a per-fragment tool-call callback. A non-nil
+// callback error aborts the stream and is reported as StreamFailed; the
+// callback observes raw fragments, never usage, provider errors or a parsed
+// tool argument.
 func DecodeStreamWithDelta(r io.Reader, onDelta DeltaFunc) *StreamResult {
-	return decodeStream(r, onDelta)
+	return decodeStream(r, onDelta, nil)
+}
+
+// DecodeStreamWithCallbacks is DecodeStreamWithDelta plus a per-fragment
+// tool-call callback. Either callback may be nil.
+func DecodeStreamWithCallbacks(r io.Reader, onDelta DeltaFunc, onToolCall ToolCallFunc) *StreamResult {
+	return decodeStream(r, onDelta, onToolCall)
 }
 
 // DecodeStream assembles an SSE stream of Chat Completions chunks into one
 // response.
 func DecodeStream(r io.Reader) *StreamResult {
-	return decodeStream(r, nil)
+	return decodeStream(r, nil, nil)
 }
 
-func decodeStream(r io.Reader, onDelta DeltaFunc) *StreamResult {
+func decodeStream(r io.Reader, onDelta DeltaFunc, onToolCall ToolCallFunc) *StreamResult {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), maxStreamLineBytes)
 	a := newAssembler()
 	a.onDelta = onDelta
+	a.onToolCall = onToolCall
 	var data []string
 
 	flush := func() error {
@@ -127,14 +152,15 @@ func hasSSEField(line string) bool {
 }
 
 type assembler struct {
-	id      string
-	created int64
-	model   string
-	choices []*choiceBuilder
-	usage   *Usage
-	done    bool
-	failed  error
-	onDelta DeltaFunc
+	id         string
+	created    int64
+	model      string
+	choices    []*choiceBuilder
+	usage      *Usage
+	done       bool
+	failed     error
+	onDelta    DeltaFunc
+	onToolCall ToolCallFunc
 }
 
 type choiceBuilder struct {
@@ -254,8 +280,26 @@ func (a *assembler) merge(ch *streamChunk) error {
 			}
 		}
 		for _, tc := range cc.Delta.ToolCalls {
+			// The VERA projection has no choice dimension: the Router requests
+			// exactly one completion candidate. A tool call on any other choice
+			// is refused rather than silently merged into the single-choice
+			// projection.
+			if cc.Index != 0 {
+				return fmt.Errorf("%w: tool call on choice index %d in a single-choice projection", ErrUnsupported, cc.Index)
+			}
 			if err := cb.mergeToolCall(tc); err != nil {
 				return err
+			}
+			if a.onToolCall != nil {
+				if err := a.onToolCall(ToolCallDelta{
+					Index:     tc.Index,
+					ID:        tc.ID,
+					Type:      tc.Type,
+					Name:      tc.Function.Name,
+					Arguments: tc.Function.Arguments,
+				}); err != nil {
+					return err
+				}
 			}
 		}
 		if cc.FinishReason != nil {

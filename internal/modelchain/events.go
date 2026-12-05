@@ -12,10 +12,16 @@ import (
 )
 
 // Event types of the VERA-owned projection. They are not the provider's SSE
-// events and carry no provider raw frames, credentials or tool arguments.
+// events and carry no provider raw frames or credentials. Tool arguments are
+// never assembled into a call here: they appear only as raw fragment strings on
+// tool_call.delta.
 const (
-	EventCallStarted     = "call.started"
-	EventContentDelta    = "content.delta"
+	EventCallStarted  = "call.started"
+	EventContentDelta = "content.delta"
+	// EventToolCallDelta carries one provider tool-call fragment. It is a raw
+	// fragment of the provider stream, projected without being parsed,
+	// completed or executed; the caller decides what a complete proposal means.
+	EventToolCallDelta   = "tool_call.delta"
 	EventCallCompleted   = "call.completed"
 	EventCallFailed      = "call.failed"
 	EventCallInterrupted = "call.interrupted"
@@ -67,16 +73,25 @@ func knowledgeAllUnknown() Knowledge {
 // Event is one projected model-chain event. It is encoded as one SSE frame by
 // the handler; the JSON body is VERA-owned and never the provider payload.
 type Event struct {
-	Type         string
-	Call         admission.Call
-	Delta        string
-	FinishReason string
-	Usage        *deepseek.Usage
-	Knowledge    Knowledge
-	Reason       string
-	Code         string
-	Message      string
-	Estimate     *Estimate
+	Type  string
+	Call  admission.Call
+	Delta string
+	// ToolCallIndex, ToolCallID, ToolCallName and ToolCallArguments carry one
+	// provider tool-call fragment for EventToolCallDelta. ID, name and
+	// arguments are fragments as the provider sent them: an empty field means
+	// this chunk carried no fragment for it. The Router never assembles a
+	// complete tool call, never parses arguments and never executes a tool.
+	ToolCallIndex     int
+	ToolCallID        string
+	ToolCallName      string
+	ToolCallArguments string
+	FinishReason      string
+	Usage             *deepseek.Usage
+	Knowledge         Knowledge
+	Reason            string
+	Code              string
+	Message           string
+	Estimate          *Estimate
 }
 
 // Estimate is a local, clearly non-settled cost estimate derived from the
@@ -98,12 +113,25 @@ type eventJSON struct {
 	Type         string          `json:"type"`
 	Call         callJSON        `json:"call"`
 	Delta        string          `json:"delta,omitempty"`
+	ToolCall     *toolCallJSON   `json:"tool_call,omitempty"`
 	FinishReason string          `json:"finish_reason,omitempty"`
 	Usage        *deepseek.Usage `json:"usage,omitempty"`
 	Knowledge    Knowledge       `json:"knowledge"`
 	Reason       string          `json:"reason,omitempty"`
 	Error        *errorJSON      `json:"error,omitempty"`
 	Estimate     *estimateJSON   `json:"local_price_estimate,omitempty"`
+}
+
+// toolCallJSON is the minimal tool-call projection payload, frozen in this
+// delta. The fields are provider fragments, not a completed call: index is
+// always present, and id/name/arguments appear only when that chunk carried
+// them. A consumer aggregates fragments by index and must not treat one
+// fragment as a complete proposal.
+type toolCallJSON struct {
+	Index      int    `json:"index"`
+	ToolCallID string `json:"tool_call_id,omitempty"`
+	Name       string `json:"name,omitempty"`
+	Arguments  string `json:"arguments,omitempty"`
 }
 
 type estimateJSON struct {
@@ -149,6 +177,14 @@ func (e Event) MarshalJSON() ([]byte, error) {
 	}
 	if e.Code != "" || e.Message != "" {
 		out.Error = &errorJSON{Code: e.Code, Message: e.Message}
+	}
+	if e.Type == EventToolCallDelta {
+		out.ToolCall = &toolCallJSON{
+			Index:      e.ToolCallIndex,
+			ToolCallID: e.ToolCallID,
+			Name:       e.ToolCallName,
+			Arguments:  e.ToolCallArguments,
+		}
 	}
 	if e.Estimate != nil {
 		out.Estimate = &estimateJSON{

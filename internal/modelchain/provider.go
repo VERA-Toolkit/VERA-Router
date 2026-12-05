@@ -20,9 +20,10 @@ import (
 // without network or credentials.
 type Sender interface {
 	// Stream sends the given original request bytes verbatim, delivers each
-	// assistant content fragment to onDelta, and returns the decoded result.
-	// onDelta's error aborts the read and is reported as StreamFailed.
-	Stream(ctx context.Context, originalRequest []byte, onDelta deepseek.DeltaFunc) *deepseek.StreamResult
+	// assistant content fragment to onDelta and each raw tool-call fragment to
+	// onToolCall, and returns the decoded result. Either callback may be nil;
+	// a callback error aborts the read and is reported as StreamFailed.
+	Stream(ctx context.Context, originalRequest []byte, onDelta deepseek.DeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult
 }
 
 // Provider transport failure identities. Callers classify with errors.Is.
@@ -64,7 +65,7 @@ func NewHTTPSender(cfg Config) *HTTPSender {
 var _ Sender = (*HTTPSender)(nil)
 
 // Stream implements Sender.
-func (s *HTTPSender) Stream(ctx context.Context, originalRequest []byte, onDelta deepseek.DeltaFunc) *deepseek.StreamResult {
+func (s *HTTPSender) Stream(ctx context.Context, originalRequest []byte, onDelta deepseek.DeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult {
 	if s == nil || s.apiKey == "" {
 		return failedStream(fmt.Errorf("%w: sender is not configured", ErrConfiguration))
 	}
@@ -89,7 +90,7 @@ func (s *HTTPSender) Stream(ctx context.Context, originalRequest []byte, onDelta
 	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(strings.ToLower(ct), "text/event-stream") {
 		return failedStream(fmt.Errorf("%w: %q", ErrProviderContentType, ct))
 	}
-	return deepseek.DecodeStreamWithDelta(resp.Body, onDelta)
+	return deepseek.DecodeStreamWithCallbacks(resp.Body, onDelta, onToolCall)
 }
 
 // providerStatusError classifies a non-200 provider response without echoing

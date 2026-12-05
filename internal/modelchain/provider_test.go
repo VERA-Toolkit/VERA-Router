@@ -90,7 +90,7 @@ func TestHTTPSenderSendsOriginalBytesVerbatim(t *testing.T) {
 	result := sender.Stream(context.Background(), requestBody, func(delta string) error {
 		deltas = append(deltas, delta)
 		return nil
-	})
+	}, nil)
 	if result.Status != deepseek.StreamCompleted {
 		t.Fatalf("status = %v (err %v); want completed", result.Status, result.Err)
 	}
@@ -114,6 +114,81 @@ func TestHTTPSenderSendsOriginalBytesVerbatim(t *testing.T) {
 	}
 }
 
+// toolCallSSE builds a provider tool-call stream: a call header chunk, two raw
+// argument halve chunks, a finish_reason=tool_calls chunk and [DONE].
+func toolCallSSE(t *testing.T) string {
+	t.Helper()
+	var b strings.Builder
+	writeChunk := func(delta map[string]any, finish any) {
+		chunk := map[string]any{
+			"id":      "chatcmpl-test",
+			"object":  "chat.completion.chunk",
+			"created": 1,
+			"model":   "deepseek-flash",
+			"choices": []any{map[string]any{
+				"index":         0,
+				"delta":         delta,
+				"finish_reason": finish,
+			}},
+		}
+		data, err := json.Marshal(chunk)
+		if err != nil {
+			t.Fatalf("marshal chunk: %v", err)
+		}
+		b.WriteString("data: ")
+		b.WriteString(string(data))
+		b.WriteString("\n\n")
+	}
+	writeChunk(map[string]any{"tool_calls": []any{map[string]any{
+		"index":    0,
+		"id":       "call_a",
+		"type":     "function",
+		"function": map[string]any{"name": "read_file", "arguments": ""},
+	}}}, nil)
+	writeChunk(map[string]any{"tool_calls": []any{map[string]any{
+		"index":    0,
+		"function": map[string]any{"arguments": `{"path":"a`},
+	}}}, nil)
+	writeChunk(map[string]any{"tool_calls": []any{map[string]any{
+		"index":    0,
+		"function": map[string]any{"arguments": `.txt"}`},
+	}}}, nil)
+	writeChunk(map[string]any{}, "tool_calls")
+	b.WriteString("data: [DONE]\n\n")
+	return b.String()
+}
+
+func TestHTTPSenderForwardsToolCallFragments(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, toolCallSSE(t))
+	}))
+	defer srv.Close()
+
+	sender := NewHTTPSender(Config{BaseURL: srv.URL, APIKey: testSecret, Model: "deepseek-flash"})
+	var fragments []deepseek.ToolCallDelta
+	result := sender.Stream(context.Background(), requestBytes(t, nil), nil, func(fragment deepseek.ToolCallDelta) error {
+		fragments = append(fragments, fragment)
+		return nil
+	})
+	if result.Status != deepseek.StreamCompleted {
+		t.Fatalf("status = %v (err %v); want completed", result.Status, result.Err)
+	}
+	if len(fragments) != 3 {
+		t.Fatalf("fragments = %+v; want the three provider fragments", fragments)
+	}
+	if fragments[0].Index != 0 || fragments[0].ID != "call_a" || fragments[0].Name != "read_file" {
+		t.Fatalf("first fragment = %+v", fragments[0])
+	}
+	if fragments[1].Arguments != `{"path":"a` || fragments[2].Arguments != `.txt"}` {
+		t.Fatalf("argument fragments = %q,%q", fragments[1].Arguments, fragments[2].Arguments)
+	}
+	calls := result.Response.Choices[0].Message.ToolCalls
+	if len(calls) != 1 || calls[0].Function.Arguments != `{"path":"a.txt"}` {
+		t.Fatalf("assembled call = %+v", calls)
+	}
+}
+
 func TestHTTPSenderClassifiesProviderErrorStatus(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -123,7 +198,7 @@ func TestHTTPSenderClassifiesProviderErrorStatus(t *testing.T) {
 	defer srv.Close()
 
 	sender := NewHTTPSender(Config{BaseURL: srv.URL, APIKey: testSecret})
-	result := sender.Stream(context.Background(), requestBytes(t, nil), nil)
+	result := sender.Stream(context.Background(), requestBytes(t, nil), nil, nil)
 	if result.Status != deepseek.StreamFailed {
 		t.Fatalf("status = %v; want failed", result.Status)
 	}
@@ -146,7 +221,7 @@ func TestHTTPSenderRejectsNonStreamResponse(t *testing.T) {
 	defer srv.Close()
 
 	sender := NewHTTPSender(Config{BaseURL: srv.URL, APIKey: testSecret})
-	result := sender.Stream(context.Background(), requestBytes(t, nil), nil)
+	result := sender.Stream(context.Background(), requestBytes(t, nil), nil, nil)
 	if result.Status != deepseek.StreamFailed || !errors.Is(result.Err, ErrProviderContentType) {
 		t.Fatalf("result = (%v,%v); want a content-type failure", result.Status, result.Err)
 	}
@@ -175,7 +250,7 @@ func TestHTTPSenderCancelAbortsInFlightRequest(t *testing.T) {
 				close(firstDelta)
 			}
 			return nil
-		})
+		}, nil)
 	}()
 	select {
 	case <-firstDelta:
@@ -206,7 +281,7 @@ func TestHTTPSenderDoesNotFollowProviderRedirect(t *testing.T) {
 	defer origin.Close()
 
 	sender := NewHTTPSender(Config{BaseURL: origin.URL, APIKey: testSecret})
-	result := sender.Stream(context.Background(), requestBytes(t, nil), nil)
+	result := sender.Stream(context.Background(), requestBytes(t, nil), nil, nil)
 	if result.Status != deepseek.StreamFailed || !errors.Is(result.Err, ErrProviderStatus) {
 		t.Fatalf("result = (%v,%v); want a provider status failure on the redirect", result.Status, result.Err)
 	}
@@ -217,7 +292,7 @@ func TestHTTPSenderDoesNotFollowProviderRedirect(t *testing.T) {
 
 func TestHTTPSenderWithoutCredentialFailsClosed(t *testing.T) {
 	sender := NewHTTPSender(Config{BaseURL: "https://api.deepseek.com"})
-	result := sender.Stream(context.Background(), requestBytes(t, nil), nil)
+	result := sender.Stream(context.Background(), requestBytes(t, nil), nil, nil)
 	if result.Status != deepseek.StreamFailed || !errors.Is(result.Err, ErrConfiguration) {
 		t.Fatalf("result = (%v,%v); want a configuration failure", result.Status, result.Err)
 	}

@@ -181,12 +181,16 @@ part of the frozen managed-call v1 wire and there is deliberately no
      `disabled` are required) and then sends **those exact bytes, verbatim** to
      the provider. The Router does not re-marshal the request.
   The response is `text/event-stream` of VERA-owned events:
-  `call.started`, `content.delta`, then exactly one terminal event
-  `call.completed`, `call.failed` or `call.interrupted`. The provider's raw SSE
-  frames, error envelopes and credentials are never forwarded. A completed event
-  reports the provider's real usage (when present) and a clearly labelled local
-  `local_price_estimate` (`settled:false`); the `cost` knowledge axis stays
-  `pending` or `unknown`, never `confirmed`.
+  `call.started`, `content.delta` and `tool_call.delta`, then exactly one
+  terminal event `call.completed`, `call.failed` or `call.interrupted`. A
+  `tool_call.delta` carries one raw provider tool-call fragment (index,
+  `tool_call_id`, name and argument fragment) exactly as projected: the Router
+  never assembles fragments into a call, validates the arguments or executes a
+  tool, and deciding whether a complete proposal exists belongs to the caller.
+  The provider's raw SSE frames, error envelopes and credentials are never
+  forwarded. A completed event reports the provider's real usage (when present)
+  and a clearly labelled local `local_price_estimate` (`settled:false`); the
+  `cost` knowledge axis stays `pending` or `unknown`, never `confirmed`.
 - `POST /vera/managed/v1/calls/stop` cancels an in-flight upstream request for
   one call. It returns `202 stop_requested` when the cancel was accepted (it does
   not claim the provider stopped), `200 already_finished` with the recorded
@@ -279,9 +283,13 @@ request to a provider.
   of driving collection growth. A finished stream with no
   usage (`usage=null`), a stream truncated before `[DONE]`, a stream that
   reaches `[DONE]` without a finish reason, and an explicit provider error are
-  reported as four distinguishable outcomes. `DecodeStreamWithDelta` adds a
-  per-fragment content callback used to project the managed stream; the full
-  response is authoritative only when the status is `StreamCompleted`.
+  reported as four distinguishable outcomes. `DecodeStreamWithCallbacks` adds
+  per-fragment content and tool-call callbacks used to project the managed
+  stream (`DecodeStreamWithDelta` remains the content-only wrapper); the full
+  response is authoritative only when the status is `StreamCompleted`. The
+  managed chain's provider seam (`internal/modelchain.Sender`) takes both
+  callbacks and forwards each projected `tool_call.delta` without assembling or
+  executing the call.
 
 Usage reports prompt/completion/total tokens plus the documented prompt-cache
 `cached_tokens` detail. Prompt cache hit/miss usage fields are not yet modeled
@@ -298,8 +306,10 @@ one adaptation point (`internal/deepseek/provider.go`) and nowhere else.
 - `internal/admission/`: managed-call v1 start (P1 admission) and lookup.
 - `internal/deepseek/`: Chat Completions request/response/SSE codec.
 - `internal/modelchain/`: development-only minimal real model chain: fixed
-  local configuration gate, original-bytes dispatch, SSE content projection and
-  minimal Stop. Process-local dispatch state; no durable terminal facts.
+  local configuration gate, original-bytes dispatch, SSE content and tool-call
+  fragment projection and minimal Stop. Process-local dispatch state; no
+  durable terminal facts; the Router never assembles or executes a projected
+  tool call.
 - `internal/devstub/`: deterministic synthetic Chat Completions response for
   codec wiring only.
 - `internal/pgstore/`: PostgreSQL pool ownership, format conversion,

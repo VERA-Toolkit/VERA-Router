@@ -2,14 +2,24 @@
 
 ## Unreleased
 
+- Project provider tool-call fragments as `tool_call.delta` events in the
+  managed dispatch stream. A fragment is emitted verbatim (index,
+  `tool_call_id`, name, argument fragment) and is never assembled, parsed or
+  executed by the Router; the caller decides what a complete proposal means.
+  The stream still carries exactly one terminal event.
+- Add `deepseek.DecodeStreamWithCallbacks(r, onDelta, onToolCall)` and extend
+  the `internal/modelchain` provider `Sender.Stream` seam with the tool-call
+  callback. `DecodeStreamWithDelta` remains the content-only wrapper; a callback
+  error aborts the read and is reported as a failed stream.
 - Add `internal/modelchain`: the development-only minimal real model chain.
   After P1 admission, `POST /vera/managed/v1/calls/dispatch` validates the
   re-submitted start envelope, verifies it matches the admitted content, allows
   exactly one dispatch, gates on the fixed local credential/model/price
   configuration (zero upstream sends on any rejection) and sends the admitted
   original request bytes verbatim to DeepSeek Chat Completions. The provider
-  stream is projected as VERA-owned `call.started`/`content.delta`/`call.*`
-  SSE events; usage is reported, cost stays unsettled and a local price estimate
+  stream is projected as VERA-owned `call.started`/`content.delta`/
+  `tool_call.delta`/`call.*` SSE events; usage is reported, cost stays
+  unsettled and a local price estimate
   is explicitly marked unsettled. No `/chat/completions` bypass is added.
 - Add `POST /vera/managed/v1/calls/stop`: minimal Stop that cancels the
   in-flight upstream request, reports `stop_requested`/`already_finished`/

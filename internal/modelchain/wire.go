@@ -8,8 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"mime"
-	"net/http"
 
 	"github.com/VERA-Toolkit/VERA-Router/internal/admission"
 )
@@ -82,44 +80,18 @@ func decodeStopRequest(data []byte) (admission.Call, error) {
 	return admission.ParseCall(w.Call)
 }
 
-// rejectionJSON is the pre-stream JSON error envelope. It keeps the managed
-// nullable-field discipline (receipt/ack explicitly null) while naming a
-// local, documented dispatch/stop error code.
-type rejectionJSON struct {
-	Version      int        `json:"version"`
-	Call         *callJSON  `json:"call"`
-	Result       string     `json:"result"`
-	Knowledge    Knowledge  `json:"knowledge"`
-	Availability string     `json:"availability"`
-	Receipt      *struct{}  `json:"receipt"`
-	Ack          *struct{}  `json:"ack"`
-	Error        *errorJSON `json:"error"`
-}
-
-type stopResponseJSON struct {
-	Version      int        `json:"version"`
-	Call         *callJSON  `json:"call"`
-	Result       string     `json:"result"`
-	Knowledge    Knowledge  `json:"knowledge"`
-	Availability string     `json:"availability"`
-	Receipt      *struct{}  `json:"receipt"`
-	Ack          *struct{}  `json:"ack"`
-	Error        *errorJSON `json:"error"`
-}
-
-// requireJSONContentType is the managed-call media-type rule.
-func requireJSONContentType(r *http.Request) bool {
-	mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	return err == nil && mt == "application/json"
-}
-
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	body, err := json.Marshal(v)
-	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_, _ = w.Write(body)
+// responseJSON is the pre-stream model-chain JSON envelope: either a rejection
+// or a stop result. It keeps the managed-call nullable-field discipline
+// (receipt/ack explicitly null) while naming a local, documented dispatch/stop
+// error code. The identity, error and knowledge objects are the admission
+// wire's, not copies, so the two entry points cannot drift.
+type responseJSON struct {
+	Version      int                  `json:"version"`
+	Call         *admission.CallJSON  `json:"call"`
+	Result       string               `json:"result"`
+	Knowledge    Knowledge            `json:"knowledge"`
+	Availability string               `json:"availability"`
+	Receipt      *struct{}            `json:"receipt"`
+	Ack          *struct{}            `json:"ack"`
+	Error        *admission.ErrorJSON `json:"error"`
 }

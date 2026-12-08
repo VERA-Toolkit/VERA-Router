@@ -3,6 +3,7 @@
 package admission
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -51,7 +52,7 @@ func (h *Handler) handleStart(w http.ResponseWriter, r *http.Request) {
 		h.writeIdentityReject(w, err)
 		return
 	}
-	if !requireJSONContentType(r) {
+	if !RequireJSONContentType(r) {
 		h.writeEnvelopeReject(w, http.StatusBadRequest, codeInvalidEnvelope, nil)
 		return
 	}
@@ -89,7 +90,7 @@ func (h *Handler) handleLookup(w http.ResponseWriter, r *http.Request) {
 		h.writeIdentityReject(w, err)
 		return
 	}
-	if !requireJSONContentType(r) {
+	if !RequireJSONContentType(r) {
 		h.writeEnvelopeReject(w, http.StatusBadRequest, codeInvalidEnvelope, nil)
 		return
 	}
@@ -116,17 +117,22 @@ func (h *Handler) handleLookup(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// requireJSONContentType reports whether the request carries the
-// application/json media type required by the managed-call v1 wire.
-func requireJSONContentType(r *http.Request) bool {
+// RequireJSONContentType reports whether the request carries the
+// application/json media type required by the managed-call v1 wire. It is
+// exported so the development-only model-chain entry point enforces the same
+// media-type rule instead of copying it.
+func RequireJSONContentType(r *http.Request) bool {
 	mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	return err == nil && mt == "application/json"
 }
 
 // ---- response writers ----
 
-func (h *Handler) writeJSON(w http.ResponseWriter, status int, resp responseJSON) {
-	body, err := marshalResponse(resp)
+// WriteJSON writes v as the JSON body of a wire response. It is exported so the
+// development-only model-chain entry point shares this serialization and its
+// internal-error behavior instead of copying them.
+func WriteJSON(w http.ResponseWriter, status int, v any) {
+	body, err := json.Marshal(v)
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
@@ -136,16 +142,23 @@ func (h *Handler) writeJSON(w http.ResponseWriter, status int, resp responseJSON
 	_, _ = w.Write(body)
 }
 
-// writeIdentityReject maps a resolver error. Unauthenticated keeps the closed
-// 401 code; any other resolver error means the identity source could not be
-// consulted and is reported as verification_unavailable, never as anonymous.
-// Both shapes disclose no object existence.
-func (h *Handler) writeIdentityReject(w http.ResponseWriter, err error) {
+// IdentityReject maps a resolver error to the shared rejection shape: the
+// unauthenticated case keeps the closed 401 code, while any other resolver
+// error means the identity source could not be consulted and is reported as
+// verification_unavailable, never as anonymous. Both shapes disclose no object
+// existence. It is exported so the development-only model-chain entry point
+// classifies resolver errors identically.
+func IdentityReject(err error) (status int, code, availability string) {
 	if errors.Is(err, ErrUnauthenticated) {
-		h.writeAuthShaped(w, http.StatusUnauthorized, codeUnauthenticated, availabilityForbidden)
-		return
+		return http.StatusUnauthorized, codeUnauthenticated, availabilityForbidden
 	}
-	h.writeAuthShaped(w, http.StatusServiceUnavailable, codeVerificationUnavailable, availabilityUnknown)
+	return http.StatusServiceUnavailable, codeVerificationUnavailable, availabilityUnknown
+}
+
+// writeIdentityReject writes the rejection for a resolver error.
+func (h *Handler) writeIdentityReject(w http.ResponseWriter, err error) {
+	status, code, availability := IdentityReject(err)
+	h.writeAuthShaped(w, status, code, availability)
 }
 
 // writeAuthShaped writes a rejection that discloses no object existence:
@@ -153,7 +166,7 @@ func (h *Handler) writeIdentityReject(w http.ResponseWriter, err error) {
 func (h *Handler) writeAuthShaped(w http.ResponseWriter, status int, code, availability string) {
 	resp := baseResponse(resultError, nil, knowledgeAllUnknown(), availability)
 	resp.Error = &errorJSON{Code: code, Message: code}
-	h.writeJSON(w, status, resp)
+	WriteJSON(w, status, resp)
 }
 
 // writeEnvelopeReject writes an envelope/domain rejection. call is echoed when
@@ -165,7 +178,7 @@ func (h *Handler) writeEnvelopeReject(w http.ResponseWriter, status int, code st
 	}
 	resp := baseResponse(resultError, cj, knowledgeAllUnknown(), availabilityUnknown)
 	resp.Error = &errorJSON{Code: code, Message: code}
-	h.writeJSON(w, status, resp)
+	WriteJSON(w, status, resp)
 }
 
 func (h *Handler) writeAccepted(w http.ResponseWriter, call Call, res AdmitResult) {
@@ -177,7 +190,7 @@ func (h *Handler) writeAccepted(w http.ResponseWriter, call Call, res AdmitResul
 		knowledgeJSON{P1: knowledgeCommitted, Dispatch: knowledgeNotStarted, Content: knowledgeNotStarted, Cost: knowledgeNotStarted},
 		availabilityAvailable)
 	resp.Receipt = receiptToJSON(res.Receipt, string(res.Admission))
-	h.writeJSON(w, status, resp)
+	WriteJSON(w, status, resp)
 }
 
 func (h *Handler) writeFound(w http.ResponseWriter, call Call, res LookupResult) {
@@ -185,13 +198,13 @@ func (h *Handler) writeFound(w http.ResponseWriter, call Call, res LookupResult)
 		knowledgeJSON{P1: knowledgeCommitted, Dispatch: knowledgeNotStarted, Content: knowledgeNotStarted, Cost: knowledgeNotStarted},
 		availabilityAvailable)
 	resp.Receipt = receiptToJSON(res.Receipt, string(AdmissionExisting))
-	h.writeJSON(w, http.StatusOK, resp)
+	WriteJSON(w, http.StatusOK, resp)
 }
 
 // writeUnknown reports a lookup miss with no existence or not-committed claim.
 func (h *Handler) writeUnknown(w http.ResponseWriter, call Call) {
 	resp := baseResponse(resultUnknown, callToJSON(call), knowledgeAllUnknown(), availabilityUnknown)
-	h.writeJSON(w, http.StatusOK, resp)
+	WriteJSON(w, http.StatusOK, resp)
 }
 
 // writeConflict reports a same-identity content conflict (409) without touching
@@ -203,7 +216,7 @@ func (h *Handler) writeConflict(w http.ResponseWriter, call Call) {
 		knowledgeJSON{P1: knowledgeCommitted, Dispatch: knowledgeUnknown, Content: knowledgeUnknown, Cost: knowledgeUnknown},
 		availabilityUnknown)
 	resp.Error = &errorJSON{Code: codeBindingConflict, Message: codeBindingConflict}
-	h.writeJSON(w, http.StatusConflict, resp)
+	WriteJSON(w, http.StatusConflict, resp)
 }
 
 // writeIndeterminate reports that a new admission's commit outcome is unknown.
@@ -216,7 +229,7 @@ func (h *Handler) writeIndeterminate(w http.ResponseWriter, call Call, err error
 	}
 	resp := baseResponse(resultError, callToJSON(call), knowledgeAllUnknown(), availabilityUnknown)
 	resp.Error = &errorJSON{Code: codeRecordingUnavailable, Message: msg}
-	h.writeJSON(w, http.StatusServiceUnavailable, resp)
+	WriteJSON(w, http.StatusServiceUnavailable, resp)
 }
 
 // writeRecordingReject writes a persistence failure with the given p1 knowledge.
@@ -225,7 +238,7 @@ func (h *Handler) writeRecordingReject(w http.ResponseWriter, call Call, p1 stri
 		knowledgeJSON{P1: p1, Dispatch: knowledgeUnknown, Content: knowledgeUnknown, Cost: knowledgeUnknown},
 		availabilityUnknown)
 	resp.Error = &errorJSON{Code: codeRecordingUnavailable, Message: codeRecordingUnavailable}
-	h.writeJSON(w, http.StatusServiceUnavailable, resp)
+	WriteJSON(w, http.StatusServiceUnavailable, resp)
 }
 
 func baseResponse(result string, call *callJSON, k knowledgeJSON, availability string) responseJSON {

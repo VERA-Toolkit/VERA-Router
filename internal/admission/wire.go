@@ -396,13 +396,6 @@ func rejectDuplicateKeys(data []byte) error {
 	}
 }
 
-// marshalResponse encodes a response envelope. It never fails for a value built
-// by this package, but the error is kept so callers cannot silently drop a
-// response.
-func marshalResponse(r responseJSON) ([]byte, error) {
-	return json.Marshal(r)
-}
-
 func callToJSON(c Call) *callJSON {
 	return &callJSON{Namespace: c.Namespace, Generation: c.Generation, CallID: c.CallID}
 }
@@ -460,4 +453,31 @@ func EnvelopeStatus(err error) int {
 // EnvelopeCode returns the closed wire error code for a wire decode rejection.
 func EnvelopeCode(err error) string {
 	return envelopeCode(err)
+}
+
+// ---- wire leaves shared with the development-only model-chain entry point ----
+//
+// The development-only model-chain operations extend the managed-call surface;
+// they are not a second wire. They carry the same identity, error and four-axis
+// knowledge objects, so those leaves are exported from this boundary instead of
+// being copied: one definition keeps the two entry points from drifting.
+
+// CallJSON is the managed-call v1 identity object.
+type CallJSON = callJSON
+
+// ErrorJSON is the managed-call v1 error object.
+type ErrorJSON = errorJSON
+
+// KnowledgeJSON is the managed-call v1 four-axis knowledge object.
+type KnowledgeJSON = knowledgeJSON
+
+// CallToJSON encodes a decoded call as the wire identity object.
+func CallToJSON(c Call) *CallJSON {
+	return callToJSON(c)
+}
+
+// KnowledgeAllUnknown returns the four-axis knowledge used where nothing is
+// known.
+func KnowledgeAllUnknown() KnowledgeJSON {
+	return knowledgeAllUnknown()
 }

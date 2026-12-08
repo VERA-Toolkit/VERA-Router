@@ -58,16 +58,13 @@ const (
 
 // Knowledge is the four-axis managed-call knowledge carried by every event and
 // stop response. p1 is the admission axis; dispatch/content/cost say what is
-// known about the upstream call and never imply settlement.
-type Knowledge struct {
-	P1       string `json:"p1"`
-	Dispatch string `json:"dispatch"`
-	Content  string `json:"content"`
-	Cost     string `json:"cost"`
-}
+// known about the upstream call and never imply settlement. The wire shape is
+// the admission package's managed-call v1 knowledge object, reused here so the
+// two entry points cannot drift.
+type Knowledge = admission.KnowledgeJSON
 
 func knowledgeAllUnknown() Knowledge {
-	return Knowledge{P1: knowledgeUnknown, Dispatch: knowledgeUnknown, Content: knowledgeUnknown, Cost: knowledgeUnknown}
+	return admission.KnowledgeAllUnknown()
 }
 
 // Event is one projected model-chain event. It is encoded as one SSE frame by
@@ -109,17 +106,17 @@ type Estimate struct {
 }
 
 type eventJSON struct {
-	Version      int             `json:"version"`
-	Type         string          `json:"type"`
-	Call         callJSON        `json:"call"`
-	Delta        string          `json:"delta,omitempty"`
-	ToolCall     *toolCallJSON   `json:"tool_call,omitempty"`
-	FinishReason string          `json:"finish_reason,omitempty"`
-	Usage        *deepseek.Usage `json:"usage,omitempty"`
-	Knowledge    Knowledge       `json:"knowledge"`
-	Reason       string          `json:"reason,omitempty"`
-	Error        *errorJSON      `json:"error,omitempty"`
-	Estimate     *estimateJSON   `json:"local_price_estimate,omitempty"`
+	Version      int                  `json:"version"`
+	Type         string               `json:"type"`
+	Call         admission.CallJSON   `json:"call"`
+	Delta        string               `json:"delta,omitempty"`
+	ToolCall     *toolCallJSON        `json:"tool_call,omitempty"`
+	FinishReason string               `json:"finish_reason,omitempty"`
+	Usage        *deepseek.Usage      `json:"usage,omitempty"`
+	Knowledge    Knowledge            `json:"knowledge"`
+	Reason       string               `json:"reason,omitempty"`
+	Error        *admission.ErrorJSON `json:"error,omitempty"`
+	Estimate     *estimateJSON        `json:"local_price_estimate,omitempty"`
 }
 
 // toolCallJSON is the minimal tool-call projection payload, frozen in this
@@ -146,21 +143,6 @@ type estimateJSON struct {
 	Settled        bool   `json:"settled"`
 }
 
-type callJSON struct {
-	Namespace  string `json:"namespace"`
-	Generation string `json:"generation"`
-	CallID     string `json:"call_id"`
-}
-
-func callToJSON(c admission.Call) callJSON {
-	return callJSON{Namespace: c.Namespace, Generation: c.Generation, CallID: c.CallID}
-}
-
-type errorJSON struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
-}
-
 // MarshalJSON encodes the event with the version-1 envelope. It never contains
 // the configured API key: failures carry only a bounded, single-line class
 // message.
@@ -168,7 +150,7 @@ func (e Event) MarshalJSON() ([]byte, error) {
 	out := eventJSON{
 		Version:      1,
 		Type:         e.Type,
-		Call:         callToJSON(e.Call),
+		Call:         *admission.CallToJSON(e.Call),
 		Delta:        e.Delta,
 		FinishReason: e.FinishReason,
 		Usage:        e.Usage,
@@ -176,7 +158,7 @@ func (e Event) MarshalJSON() ([]byte, error) {
 		Reason:       e.Reason,
 	}
 	if e.Code != "" || e.Message != "" {
-		out.Error = &errorJSON{Code: e.Code, Message: e.Message}
+		out.Error = &admission.ErrorJSON{Code: e.Code, Message: e.Message}
 	}
 	if e.Type == EventToolCallDelta {
 		out.ToolCall = &toolCallJSON{

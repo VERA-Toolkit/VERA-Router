@@ -35,7 +35,7 @@ func (h *Handler) handleDispatch(w http.ResponseWriter, r *http.Request) {
 		writeIdentityReject(w, err)
 		return
 	}
-	if !requireJSONContentType(r) {
+	if !admission.RequireJSONContentType(r) {
 		writeRejection(w, http.StatusBadRequest, codeInvalidEnvelope, nil, "content type must be application/json")
 		return
 	}
@@ -82,7 +82,7 @@ func (h *Handler) handleStop(w http.ResponseWriter, r *http.Request) {
 		writeIdentityReject(w, err)
 		return
 	}
-	if !requireJSONContentType(r) {
+	if !admission.RequireJSONContentType(r) {
 		writeRejection(w, http.StatusBadRequest, codeInvalidEnvelope, nil, "content type must be application/json")
 		return
 	}
@@ -102,10 +102,10 @@ func (h *Handler) handleStop(w http.ResponseWriter, r *http.Request) {
 	if res.Result == StopRequested {
 		status = http.StatusAccepted
 	}
-	callPtr := callToJSON(call)
-	writeJSON(w, status, stopResponseJSON{
+	callPtr := admission.CallToJSON(call)
+	admission.WriteJSON(w, status, responseJSON{
 		Version:      1,
-		Call:         &callPtr,
+		Call:         callPtr,
 		Result:       res.Result,
 		Knowledge:    res.Knowledge,
 		Availability: res.Availability,
@@ -142,18 +142,19 @@ func writeDispatchError(w http.ResponseWriter, call admission.Call, err error) {
 	}
 }
 
-// writeIdentityReject mirrors the admission slice: unauthenticated keeps the
-// closed 401 shape; any other resolver error means the identity source could
-// not be consulted and is reported as verification_unavailable.
+// writeIdentityReject maps a resolver error the way the admission slice does:
+// unauthenticated keeps the closed 401 shape, while any other resolver error
+// means the identity source could not be consulted and is reported as
+// verification_unavailable. The classification itself is the shared
+// admission.IdentityReject, so both entry points make the same decision.
 func writeIdentityReject(w http.ResponseWriter, err error) {
-	if errors.Is(err, admission.ErrUnauthenticated) {
-		writeRejectionWithAvailability(w, http.StatusUnauthorized, "unauthenticated", nil, availabilityForbidden, "unauthenticated")
-		return
+	status, code, availability := admission.IdentityReject(err)
+	message := code
+	if status != http.StatusUnauthorized {
+		message = "the identity source could not be consulted"
 	}
-	writeRejection(w, http.StatusServiceUnavailable, "verification_unavailable", nil, "the identity source could not be consulted")
+	writeRejectionWithKnowledgeAndAvailability(w, status, code, nil, knowledgeAllUnknown(), availability, message)
 }
-
-const availabilityForbidden = "forbidden"
 
 func writeRejection(w http.ResponseWriter, status int, code string, call *admission.Call, message string) {
 	writeRejectionWithKnowledge(w, status, code, call, knowledgeAllUnknown(), message)
@@ -163,25 +164,20 @@ func writeRejectionWithKnowledge(w http.ResponseWriter, status int, code string,
 	writeRejectionWithKnowledgeAndAvailability(w, status, code, call, k, availabilityUnknown, message)
 }
 
-func writeRejectionWithAvailability(w http.ResponseWriter, status int, code string, call *admission.Call, availability, message string) {
-	writeRejectionWithKnowledgeAndAvailability(w, status, code, call, knowledgeAllUnknown(), availability, message)
-}
-
 func writeRejectionWithKnowledgeAndAvailability(w http.ResponseWriter, status int, code string, call *admission.Call, k Knowledge, availability, message string) {
-	var callPtr *callJSON
+	var callPtr *admission.CallJSON
 	if call != nil {
-		cj := callToJSON(*call)
-		callPtr = &cj
+		callPtr = admission.CallToJSON(*call)
 	}
 	if message == "" {
 		message = code
 	}
-	writeJSON(w, status, rejectionJSON{
+	admission.WriteJSON(w, status, responseJSON{
 		Version:      1,
 		Call:         callPtr,
 		Result:       "error",
 		Knowledge:    k,
 		Availability: availability,
-		Error:        &errorJSON{Code: code, Message: message},
+		Error:        &admission.ErrorJSON{Code: code, Message: message},
 	})
 }

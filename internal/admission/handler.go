@@ -142,30 +142,54 @@ func WriteJSON(w http.ResponseWriter, status int, v any) {
 	_, _ = w.Write(body)
 }
 
+// IdentityRejectResult is the shared resolver-error rejection shape: the wire
+// status, the closed wire error code, the availability axis, and the human
+// message that accompanies the code in the error envelope.
+type IdentityRejectResult struct {
+	Status       int
+	Code         string
+	Availability string
+	Message      string
+}
+
+// identitySourceUnavailableMessage is the single shared prose sentence used
+// when the identity source could not be consulted.
+const identitySourceUnavailableMessage = "the identity source could not be consulted"
+
 // IdentityReject maps a resolver error to the shared rejection shape: the
 // unauthenticated case keeps the closed 401 code, while any other resolver
 // error means the identity source could not be consulted and is reported as
 // verification_unavailable, never as anonymous. Both shapes disclose no object
 // existence. It is exported so the development-only model-chain entry point
-// classifies resolver errors identically.
-func IdentityReject(err error) (status int, code, availability string) {
+// classifies resolver errors identically, including the error message.
+func IdentityReject(err error) IdentityRejectResult {
 	if errors.Is(err, ErrUnauthenticated) {
-		return http.StatusUnauthorized, codeUnauthenticated, availabilityForbidden
+		return IdentityRejectResult{
+			Status:       http.StatusUnauthorized,
+			Code:         codeUnauthenticated,
+			Availability: availabilityForbidden,
+			Message:      codeUnauthenticated,
+		}
 	}
-	return http.StatusServiceUnavailable, codeVerificationUnavailable, availabilityUnknown
+	return IdentityRejectResult{
+		Status:       http.StatusServiceUnavailable,
+		Code:         codeVerificationUnavailable,
+		Availability: availabilityUnknown,
+		Message:      identitySourceUnavailableMessage,
+	}
 }
 
 // writeIdentityReject writes the rejection for a resolver error.
 func (h *Handler) writeIdentityReject(w http.ResponseWriter, err error) {
-	status, code, availability := IdentityReject(err)
-	h.writeAuthShaped(w, status, code, availability)
+	res := IdentityReject(err)
+	h.writeAuthShaped(w, res.Status, res.Code, res.Availability, res.Message)
 }
 
 // writeAuthShaped writes a rejection that discloses no object existence:
 // call=null, four-axis unknown, and the given availability.
-func (h *Handler) writeAuthShaped(w http.ResponseWriter, status int, code, availability string) {
+func (h *Handler) writeAuthShaped(w http.ResponseWriter, status int, code, availability, message string) {
 	resp := baseResponse(resultError, nil, knowledgeAllUnknown(), availability)
-	resp.Error = &errorJSON{Code: code, Message: code}
+	resp.Error = &errorJSON{Code: code, Message: message}
 	WriteJSON(w, status, resp)
 }
 

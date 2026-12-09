@@ -145,15 +145,12 @@ func writeDispatchError(w http.ResponseWriter, call admission.Call, err error) {
 // writeIdentityReject maps a resolver error the way the admission slice does:
 // unauthenticated keeps the closed 401 shape, while any other resolver error
 // means the identity source could not be consulted and is reported as
-// verification_unavailable. The classification itself is the shared
-// admission.IdentityReject, so both entry points make the same decision.
+// verification_unavailable. The whole classification, including the error
+// message, is the shared admission.IdentityReject and is passed through
+// unchanged, so both entry points emit the same decision.
 func writeIdentityReject(w http.ResponseWriter, err error) {
-	status, code, availability := admission.IdentityReject(err)
-	message := code
-	if status != http.StatusUnauthorized {
-		message = "the identity source could not be consulted"
-	}
-	writeRejectionWithKnowledgeAndAvailability(w, status, code, nil, knowledgeAllUnknown(), availability, message)
+	res := admission.IdentityReject(err)
+	writeRejectionWithKnowledgeAndAvailability(w, res.Status, res.Code, nil, knowledgeAllUnknown(), res.Availability, res.Message)
 }
 
 func writeRejection(w http.ResponseWriter, status int, code string, call *admission.Call, message string) {

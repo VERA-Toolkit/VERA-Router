@@ -18,6 +18,10 @@ import (
 const (
 	EventCallStarted  = "call.started"
 	EventContentDelta = "content.delta"
+	// EventReasoningDelta carries one raw provider reasoning fragment. It is
+	// an internal Router-to-Agent channel only: reasoning never rides on
+	// content.delta and never appears in public Client events.
+	EventReasoningDelta = "reasoning.delta"
 	// EventToolCallDelta carries one provider tool-call fragment. It is a raw
 	// fragment of the provider stream, projected without being parsed,
 	// completed or executed; the caller decides what a complete proposal means.
@@ -36,6 +40,11 @@ const (
 	codeDecodeError      = "decode_error"
 	codeDeadlineExceeded = "deadline_exceeded"
 	codeInternalError    = "internal_error"
+	// codeUnsupportedResponseField is a bounded local failure: the provider
+	// response carried non-null fields this Router does not model. It is never
+	// reported as success, never a decode_error and never a fabricated
+	// provider_error.
+	codeUnsupportedResponseField = "unsupported_response_field"
 )
 
 // Knowledge axis values. They follow the managed-call v1 vocabulary: knowledge
@@ -70,8 +79,11 @@ func knowledgeAllUnknown() Knowledge {
 // Event is one projected model-chain event. It is encoded as one SSE frame by
 // the handler; the JSON body is VERA-owned and never the provider payload.
 type Event struct {
-	Type  string
-	Call  admission.Call
+	Type string
+	Call admission.Call
+	// Delta carries one content fragment for EventContentDelta and one raw
+	// reasoning fragment for EventReasoningDelta. The event type keeps the
+	// two channels strictly disjoint.
 	Delta string
 	// ToolCallIndex, ToolCallID, ToolCallName and ToolCallArguments carry one
 	// provider tool-call fragment for EventToolCallDelta. ID, name and
@@ -89,6 +101,17 @@ type Event struct {
 	Code              string
 	Message           string
 	Estimate          *Estimate
+	// ReasoningContent is the full final provider reasoning on call.completed
+	// when thinking is enabled and the provider returned non-empty reasoning.
+	// It is omitted on every other event and is never populated while thinking
+	// is disabled.
+	ReasoningContent  string
+	RequestedModel    string
+	ServedModel       string
+	SystemFingerprint string
+	// Diagnostics is bounded metadata (path, length, sha256) about response
+	// fields this Router does not model. It never carries raw provider values.
+	Diagnostics []deepseek.FieldDiagnostic
 }
 
 // Estimate is a local, clearly non-settled cost estimate derived from the
@@ -106,17 +129,22 @@ type Estimate struct {
 }
 
 type eventJSON struct {
-	Version      int                  `json:"version"`
-	Type         string               `json:"type"`
-	Call         admission.CallJSON   `json:"call"`
-	Delta        string               `json:"delta,omitempty"`
-	ToolCall     *toolCallJSON        `json:"tool_call,omitempty"`
-	FinishReason string               `json:"finish_reason,omitempty"`
-	Usage        *deepseek.Usage      `json:"usage,omitempty"`
-	Knowledge    Knowledge            `json:"knowledge"`
-	Reason       string               `json:"reason,omitempty"`
-	Error        *admission.ErrorJSON `json:"error,omitempty"`
-	Estimate     *estimateJSON        `json:"local_price_estimate,omitempty"`
+	Version           int                        `json:"version"`
+	Type              string                     `json:"type"`
+	Call              admission.CallJSON         `json:"call"`
+	Delta             string                     `json:"delta,omitempty"`
+	ToolCall          *toolCallJSON              `json:"tool_call,omitempty"`
+	FinishReason      string                     `json:"finish_reason,omitempty"`
+	Usage             *deepseek.Usage            `json:"usage,omitempty"`
+	Knowledge         Knowledge                  `json:"knowledge"`
+	Reason            string                     `json:"reason,omitempty"`
+	Error             *admission.ErrorJSON       `json:"error,omitempty"`
+	Estimate          *estimateJSON              `json:"local_price_estimate,omitempty"`
+	ReasoningContent  string                     `json:"reasoning_content,omitempty"`
+	RequestedModel    string                     `json:"requested_model,omitempty"`
+	ServedModel       string                     `json:"served_model,omitempty"`
+	SystemFingerprint string                     `json:"system_fingerprint,omitempty"`
+	Diagnostics       []deepseek.FieldDiagnostic `json:"diagnostics,omitempty"`
 }
 
 // toolCallJSON is the minimal tool-call projection payload, frozen in this
@@ -148,14 +176,19 @@ type estimateJSON struct {
 // message.
 func (e Event) MarshalJSON() ([]byte, error) {
 	out := eventJSON{
-		Version:      1,
-		Type:         e.Type,
-		Call:         *admission.CallToJSON(e.Call),
-		Delta:        e.Delta,
-		FinishReason: e.FinishReason,
-		Usage:        e.Usage,
-		Knowledge:    e.Knowledge,
-		Reason:       e.Reason,
+		Version:           1,
+		Type:              e.Type,
+		Call:              *admission.CallToJSON(e.Call),
+		Delta:             e.Delta,
+		FinishReason:      e.FinishReason,
+		Usage:             e.Usage,
+		Knowledge:         e.Knowledge,
+		Reason:            e.Reason,
+		ReasoningContent:  e.ReasoningContent,
+		RequestedModel:    e.RequestedModel,
+		ServedModel:       e.ServedModel,
+		SystemFingerprint: e.SystemFingerprint,
+		Diagnostics:       e.Diagnostics,
 	}
 	if e.Code != "" || e.Message != "" {
 		out.Error = &admission.ErrorJSON{Code: e.Code, Message: e.Message}

@@ -22,6 +22,11 @@ const (
 	EnvBaseURL     = "VERA_ROUTER_DEEPSEEK_BASE_URL"
 	EnvPriceInput  = "VERA_ROUTER_PRICE_INPUT_MICRO_USD_PER_MTOKEN"
 	EnvPriceOutput = "VERA_ROUTER_PRICE_OUTPUT_MICRO_USD_PER_MTOKEN"
+	// EnvThinking is the trusted capability policy: absent or "disabled" means
+	// enabled-thinking requests are refused; "enabled" permits enabled requests
+	// with a locally legal effort. Disabled requests stay legal for auxiliary
+	// calls (title/summary) under both policies.
+	EnvThinking = "VERA_ROUTER_DEEPSEEK_THINKING"
 )
 
 const (
@@ -84,6 +89,12 @@ type Config struct {
 	APIKey                        string
 	PriceInputMicroUSDPerMillion  int64
 	PriceOutputMicroUSDPerMillion int64
+	// AllowThinking is the trusted host's capability gate. Its zero value keeps
+	// the baseline behavior: only explicitly disabled thinking is dispatchable.
+	// When true, enabled requests are admitted only with a legal low/high/max
+	// effort carried by the trusted caller's request bytes; disabled auxiliary
+	// requests remain legal. The Router never selects or alters the effort.
+	AllowThinking bool
 }
 
 // LoadConfig reads the fixed local configuration through getenv (normally
@@ -129,6 +140,9 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		invalid = append(invalid, EnvPriceOutput)
 	}
 
+	allowThinking, thinkingInvalid := parseThinkingPolicy(getenv)
+	invalid = append(invalid, thinkingInvalid...)
+
 	if len(missing) > 0 || len(invalid) > 0 {
 		return Config{}, &ConfigError{Missing: missing, Invalid: invalid}
 	}
@@ -138,6 +152,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		APIKey:                        key,
 		PriceInputMicroUSDPerMillion:  inPrice,
 		PriceOutputMicroUSDPerMillion: outPrice,
+		AllowThinking:                 allowThinking,
 	}, nil
 }
 

@@ -136,7 +136,7 @@ func TestDispatchStreamsSSEAndCompletedEvent(t *testing.T) {
 	svc, store, sender := newServiceHarness(t, testConfig(), nil)
 	req := testStartRequest(t, testCall(t), validRequestBytes(t))
 	store.put(req)
-	sender.action = func(_ context.Context, _ []byte, onDelta deepseek.DeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult {
+	sender.action = func(_ context.Context, _ []byte, onDelta deepseek.DeltaFunc, onReasoning deepseek.ReasoningDeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult {
 		_ = onDelta("Hel")
 		_ = onDelta("lo")
 		return &deepseek.StreamResult{
@@ -185,7 +185,7 @@ func TestDispatchProjectsToolCallFragmentsOverSSE(t *testing.T) {
 	svc, store, sender := newServiceHarness(t, testConfig(), nil)
 	req := testStartRequest(t, testCall(t), validRequestBytes(t))
 	store.put(req)
-	sender.action = func(_ context.Context, _ []byte, _ deepseek.DeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult {
+	sender.action = func(_ context.Context, _ []byte, _ deepseek.DeltaFunc, onReasoning deepseek.ReasoningDeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult {
 		_ = onToolCall(deepseek.ToolCallDelta{Index: 0, ID: "call_a", Type: deepseek.ToolTypeFunction, Name: "read_file"})
 		_ = onToolCall(deepseek.ToolCallDelta{Index: 0, Arguments: `{"path":"a`})
 		_ = onToolCall(deepseek.ToolCallDelta{Index: 0, Arguments: `.txt"}`})
@@ -251,7 +251,7 @@ func TestDispatchRejectsUnadmittedConflictAndSecondDispatch(t *testing.T) {
 	}
 
 	// First dispatch succeeds; replay is rejected without a second upstream call.
-	sender.action = func(_ context.Context, _ []byte, onDelta deepseek.DeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult {
+	sender.action = func(_ context.Context, _ []byte, onDelta deepseek.DeltaFunc, onReasoning deepseek.ReasoningDeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult {
 		_ = onDelta("ok")
 		return &deepseek.StreamResult{Status: deepseek.StreamCompleted, Response: completedResponse("ok", nil)}
 	}
@@ -280,7 +280,7 @@ func TestStopOverHTTPCancelsInFlightAndDoesNotFakeCompletion(t *testing.T) {
 
 	started := make(chan struct{})
 	canceled := make(chan struct{})
-	sender.action = func(ctx context.Context, _ []byte, onDelta deepseek.DeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult {
+	sender.action = func(ctx context.Context, _ []byte, onDelta deepseek.DeltaFunc, onReasoning deepseek.ReasoningDeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult {
 		_ = onDelta("first")
 		close(started)
 		<-ctx.Done()

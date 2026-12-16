@@ -19,9 +19,11 @@ func EncodeRequest(r *Request) ([]byte, error) {
 	return json.Marshal(r)
 }
 
-// DecodeResponse decodes a non-streaming Chat Completions response. Unknown
-// JSON fields are ignored for forward compatibility; unknown completion
-// semantics (finish_reason, roles, tool-call types) are rejected.
+// DecodeResponse decodes a non-streaming Chat Completions response. Unmodeled
+// non-null JSON fields do not break decoding but are reported as bounded,
+// metadata-only FieldDiagnostics on Response.Diagnostics; they are never
+// silently dropped or retained raw. Unknown completion semantics
+// (finish_reason, roles, tool-call types) are rejected.
 func DecodeResponse(data []byte) (*Response, error) {
 	if err := providerError(data); err != nil {
 		return nil, err
@@ -33,6 +35,7 @@ func DecodeResponse(data []byte) (*Response, error) {
 	if err := resp.Validate(); err != nil {
 		return nil, err
 	}
+	resp.Diagnostics = scanResponseDiagnostics(data)
 	return &resp, nil
 }
 
@@ -86,7 +89,8 @@ func providerError(data []byte) error {
 }
 
 // unmarshal decodes data and wraps any JSON error as ErrMalformed. Unknown
-// fields are not rejected: provider payloads decode forward-compatibly.
+// response fields are not rejected by json.Unmarshal; the response scanners
+// report them as FieldDiagnostics so they are never silently dropped.
 func unmarshal(data []byte, v any) error {
 	if err := json.Unmarshal(data, v); err != nil {
 		return fmt.Errorf("%w: %v", ErrMalformed, err)

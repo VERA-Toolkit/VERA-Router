@@ -124,7 +124,8 @@ func (s *Service) Begin(ctx context.Context, req admission.StartRequest) (*Dispa
 	if err != nil {
 		return nil, err
 	}
-	if err := validateOriginalRequest(req, cfg); err != nil {
+	thinkingEnabled, err := validateOriginalRequest(req, cfg)
+	if err != nil {
 		return nil, err
 	}
 	if req.Deadline != nil && !req.Deadline.After(time.Now()) {
@@ -151,15 +152,17 @@ func (s *Service) Begin(ctx context.Context, req admission.StartRequest) (*Dispa
 	s.mu.Unlock()
 
 	return &Dispatch{
-		svc:      s,
-		key:      k,
-		call:     req.Call,
-		request:  req.Request,
-		deadline: req.Deadline,
-		cfg:      cfg,
-		sender:   sender,
-		ctx:      runCtx,
-		flight:   fl,
+		svc:             s,
+		key:             k,
+		call:            req.Call,
+		request:         req.Request,
+		deadline:        req.Deadline,
+		cfg:             cfg,
+		sender:          sender,
+		ctx:             runCtx,
+		flight:          fl,
+		thinkingEnabled: thinkingEnabled,
+		requestedModel:  cfg.Model,
 	}, nil
 }
 
@@ -175,6 +178,10 @@ type Dispatch struct {
 	sender   Sender
 	ctx      context.Context
 	flight   *flight
+	// thinkingEnabled is the trusted mode snapshot from configuration. Only
+	// an enabled snapshot may project reasoning into events.
+	thinkingEnabled bool
+	requestedModel  string
 
 	finishOnce sync.Once
 }
@@ -182,27 +189,52 @@ type Dispatch struct {
 // validateOriginalRequest checks that the admitted bytes are a dispatchable
 // original request for the fixed local model. The bytes are validated, never
 // re-encoded: the Router sends exactly the admitted bytes to the provider.
-func validateOriginalRequest(req admission.StartRequest, cfg Config) error {
+func validateOriginalRequest(req admission.StartRequest, cfg Config) (bool, error) {
 	if req.Protocol != protocolOpenAIChat {
-		return fmt.Errorf("%w: protocol %q is not implemented", ErrInvalidRequest, req.Protocol)
+		return false, fmt.Errorf("%w: protocol %q is not implemented", ErrInvalidRequest, req.Protocol)
 	}
 	decoded, err := deepseek.DecodeRequest(req.Request)
 	if err != nil {
-		return fmt.Errorf("%w: original request is not a valid Chat Completions request: %v", ErrInvalidRequest, err)
+		return false, fmt.Errorf("%w: original request is not a valid Chat Completions request: %v", ErrInvalidRequest, err)
 	}
 	if decoded.Model != cfg.Model {
-		return fmt.Errorf("%w: request model does not match the configured local model", ErrInvalidRequest)
+		return false, fmt.Errorf("%w: request model does not match the configured local model", ErrInvalidRequest)
 	}
 	if !decoded.Stream {
-		return fmt.Errorf("%w: request does not enable streaming", ErrInvalidRequest)
+		return false, fmt.Errorf("%w: request does not enable streaming", ErrInvalidRequest)
 	}
 	if decoded.StreamOptions == nil || !decoded.StreamOptions.IncludeUsage {
-		return fmt.Errorf("%w: request does not enable stream usage reporting", ErrInvalidRequest)
+		return false, fmt.Errorf("%w: request does not enable stream usage reporting", ErrInvalidRequest)
 	}
-	if decoded.Thinking == nil || decoded.Thinking.Type != deepseek.ThinkingTypeDisabled {
-		return fmt.Errorf("%w: request does not explicitly disable thinking", ErrInvalidRequest)
+	return validateRequestThinking(decoded, cfg)
+}
+
+// validateRequestThinking admits explicitly disabled requests or, only when the
+// trusted Router configuration allows thinking, enabled requests with a local
+// low/high/max effort. Legal effort values come from the trusted caller's
+// snapshot in the request bytes: the Router validates them and never selects,
+// rewrites or trusts a model-proposed effort.
+func validateRequestThinking(decoded *deepseek.Request, cfg Config) (bool, error) {
+	if decoded.Thinking == nil {
+		return false, fmt.Errorf("%w: request does not explicitly declare a thinking switch", ErrInvalidRequest)
 	}
-	return nil
+	switch decoded.Thinking.Type {
+	case deepseek.ThinkingTypeDisabled:
+		if decoded.ReasoningEffort != "" {
+			return false, fmt.Errorf("%w: request carries reasoning effort while thinking is disabled", ErrInvalidRequest)
+		}
+		return false, nil
+	case deepseek.ThinkingTypeEnabled:
+		if !cfg.AllowThinking {
+			return false, fmt.Errorf("%w: thinking is disabled by the trusted Router configuration", ErrInvalidRequest)
+		}
+		if !deepseek.ValidReasoningEffort(decoded.ReasoningEffort) {
+			return false, fmt.Errorf("%w: request reasoning effort is not in the local allowlist", ErrInvalidRequest)
+		}
+		return true, nil
+	default:
+		return false, fmt.Errorf("%w: request thinking type is not enabled or disabled", ErrInvalidRequest)
+	}
 }
 
 // Run sends the original request bytes to the provider and projects the stream.
@@ -249,6 +281,12 @@ func (d *Dispatch) Run(emit func(Event) error) {
 		func(delta string) error {
 			return send(Event{Type: EventContentDelta, Call: d.call, Delta: delta, Knowledge: started})
 		},
+		func(delta string) error {
+			if delta == "" || !d.thinkingEnabled {
+				return nil
+			}
+			return send(Event{Type: EventReasoningDelta, Call: d.call, Delta: delta, Knowledge: started})
+		},
 		func(toolCall deepseek.ToolCallDelta) error {
 			// Project the provider fragment as-is. Nothing is assembled,
 			// parsed or executed here: the consumer aggregates by index and a
@@ -289,37 +327,89 @@ func (d *Dispatch) classify(result *deepseek.StreamResult) (Event, recordedOutco
 		return Event{Type: EventCallFailed, Call: d.call, Knowledge: cur, Code: codeInternalError, Message: "provider returned no result"},
 			recordedOutcome{knowledge: cur, availability: availabilityUnknown}
 	}
+	diags := streamDiagnostics(result)
 
 	if d.flight.stopRequested.Load() && result.Status != deepseek.StreamCompleted {
 		cur.Content = knowledgeInterrupted
-		return Event{Type: EventCallInterrupted, Call: d.call, Knowledge: cur, Reason: "stop_requested"},
+		return Event{Type: EventCallInterrupted, Call: d.call, Knowledge: cur, Reason: "stop_requested", Diagnostics: diags},
 			recordedOutcome{knowledge: cur, availability: availabilityAvailable}
 	}
 
-	switch result.Status {
-	case deepseek.StreamCompleted:
-		finishReason := ""
-		usage := (*deepseek.Usage)(nil)
-		if result.Response != nil {
-			usage = result.Response.Usage
-			if len(result.Response.Choices) > 0 {
-				finishReason = result.Response.Choices[0].FinishReason
-			}
+	if result.Status == deepseek.StreamCompleted {
+		if len(diags) > 0 {
+			return d.unsupportedResponseField(cur, diags)
 		}
-		k := Knowledge{P1: knowledgeCommitted, Dispatch: knowledgeStarted, Content: knowledgeEnded, Cost: knowledgeUnknown}
-		if usage != nil {
-			k.Cost = knowledgePending
-		}
-		return Event{
-				Type:         EventCallCompleted,
-				Call:         d.call,
-				FinishReason: finishReason,
-				Usage:        usage,
-				Knowledge:    k,
-				Estimate:     estimateUsage(usage, d.cfg),
-			},
-			recordedOutcome{knowledge: k, availability: availabilityAvailable}
+		return d.classifyCompleted(result)
+	}
+	terminal, outcome := d.classifyNonCompleted(result, cur)
+	terminal.Diagnostics = diags
+	return terminal, outcome
+}
 
+// streamDiagnostics returns unknown-field metadata from a decoded result.
+func streamDiagnostics(result *deepseek.StreamResult) []deepseek.FieldDiagnostic {
+	if result == nil {
+		return nil
+	}
+	if result.Response != nil && len(result.Response.Diagnostics) > 0 {
+		return result.Response.Diagnostics
+	}
+	return result.Diagnostics
+}
+
+// unsupportedResponseField turns unmodeled non-null provider fields into a
+// bounded local failure carrying only path/length/digest metadata. It never
+// reports the response as completed and never echoes raw values.
+func (d *Dispatch) unsupportedResponseField(cur Knowledge, diags []deepseek.FieldDiagnostic) (Event, recordedOutcome) {
+	return Event{
+			Type: EventCallFailed, Call: d.call, Knowledge: cur,
+			Code: codeUnsupportedResponseField, Message: "provider response contains fields this Router does not model",
+			Diagnostics: diags,
+		},
+		recordedOutcome{knowledge: cur, availability: availabilityAvailable}
+}
+
+// classifyCompleted maps a completed provider stream. The two provider
+// interruption finish reasons become a deterministic call.interrupted (never a
+// completed call and never decode_error); everything else keeps the existing
+// completed projection.
+func (d *Dispatch) classifyCompleted(result *deepseek.StreamResult) (Event, recordedOutcome) {
+	finishReason := ""
+	usage := (*deepseek.Usage)(nil)
+	resp := result.Response
+	if resp != nil {
+		usage = resp.Usage
+		if len(resp.Choices) > 0 {
+			finishReason = resp.Choices[0].FinishReason
+		}
+	}
+	if finishReason == deepseek.FinishReasonAborted || finishReason == deepseek.FinishReasonInsufficientSystemResource {
+		cur := Knowledge{P1: knowledgeCommitted, Dispatch: knowledgeStarted, Content: knowledgeInterrupted, Cost: knowledgeUnknown}
+		return Event{Type: EventCallInterrupted, Call: d.call, FinishReason: finishReason, Knowledge: cur, Reason: finishReason},
+			recordedOutcome{knowledge: cur, availability: availabilityAvailable}
+	}
+	k := Knowledge{P1: knowledgeCommitted, Dispatch: knowledgeStarted, Content: knowledgeEnded, Cost: knowledgeUnknown}
+	if usage != nil {
+		k.Cost = knowledgePending
+	}
+	ev := Event{
+		Type: EventCallCompleted, Call: d.call, FinishReason: finishReason, Usage: usage,
+		Knowledge: k, Estimate: estimateUsage(usage, d.cfg), RequestedModel: d.requestedModel,
+	}
+	if resp != nil {
+		ev.ServedModel = resp.Model
+		ev.SystemFingerprint = resp.SystemFingerprint
+		if d.thinkingEnabled && len(resp.Choices) > 0 {
+			ev.ReasoningContent = resp.Choices[0].Message.ReasoningContent
+		}
+	}
+	return ev, recordedOutcome{knowledge: k, availability: availabilityAvailable}
+}
+
+// classifyNonCompleted keeps the existing interrupted/failed classification for
+// truncated, incomplete and failed streams.
+func (d *Dispatch) classifyNonCompleted(result *deepseek.StreamResult, cur Knowledge) (Event, recordedOutcome) {
+	switch result.Status {
 	case deepseek.StreamTruncated:
 		cur.Content = knowledgeInterrupted
 		return Event{Type: EventCallInterrupted, Call: d.call, Knowledge: cur, Reason: codeStreamTruncated, Code: codeStreamTruncated, Message: "provider stream ended before [DONE]"},

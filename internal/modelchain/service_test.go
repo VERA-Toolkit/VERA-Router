@@ -77,7 +77,10 @@ func TestBeginRejectsBeforeAnyUpstreamSend(t *testing.T) {
 		{name: "streaming is not enabled", mutate: func(r *deepseek.Request) { r.Stream = false }},
 		{name: "stream usage is not enabled", mutate: func(r *deepseek.Request) { r.StreamOptions = nil }},
 		{name: "thinking is not explicitly disabled", mutate: func(r *deepseek.Request) { r.Thinking = nil }},
-		{name: "thinking is enabled", mutate: func(r *deepseek.Request) { r.Thinking = &deepseek.Thinking{Type: deepseek.ThinkingTypeEnabled} }},
+		{name: "request enables thinking while trusted config keeps it disabled", mutate: func(r *deepseek.Request) {
+			r.Thinking = deepseek.ThinkingEnabled()
+			r.ReasoningEffort = deepseek.ReasoningEffortLow
+		}},
 		{name: "request is not valid JSON", bytes: func(*testing.T) []byte { return []byte("{") }},
 	}
 	for _, tc := range requestCases {
@@ -120,7 +123,7 @@ func TestDispatchSendsAdmittedBytesVerbatimAndProjectsStream(t *testing.T) {
 	req := testStartRequest(t, testCall(t), requestBytes(t, nil))
 	store.put(req)
 	usage := &deepseek.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15}
-	sender.action = func(_ context.Context, _ []byte, onDelta deepseek.DeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult {
+	sender.action = func(_ context.Context, _ []byte, onDelta deepseek.DeltaFunc, onReasoning deepseek.ReasoningDeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult {
 		_ = onDelta("Hel")
 		_ = onDelta("lo")
 		return &deepseek.StreamResult{Status: deepseek.StreamCompleted, Response: completedResponse("Hello", usage)}
@@ -198,7 +201,7 @@ func TestDispatchTruncatedStreamIsInterruptedNotCompleted(t *testing.T) {
 	svc, store, sender := newServiceHarness(t, testConfig(), nil)
 	req := testStartRequest(t, testCall(t), validRequestBytes(t))
 	store.put(req)
-	sender.action = func(_ context.Context, _ []byte, onDelta deepseek.DeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult {
+	sender.action = func(_ context.Context, _ []byte, onDelta deepseek.DeltaFunc, onReasoning deepseek.ReasoningDeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult {
 		_ = onDelta("partial")
 		return &deepseek.StreamResult{Status: deepseek.StreamTruncated, Err: deepseek.ErrTruncated}
 	}
@@ -228,7 +231,7 @@ func TestDispatchProviderFailureKeepsCostUnknown(t *testing.T) {
 	svc, store, sender := newServiceHarness(t, testConfig(), nil)
 	req := testStartRequest(t, testCall(t), validRequestBytes(t))
 	store.put(req)
-	sender.action = func(context.Context, []byte, deepseek.DeltaFunc, deepseek.ToolCallFunc) *deepseek.StreamResult {
+	sender.action = func(context.Context, []byte, deepseek.DeltaFunc, deepseek.ReasoningDeltaFunc, deepseek.ToolCallFunc) *deepseek.StreamResult {
 		return &deepseek.StreamResult{Status: deepseek.StreamFailed, Err: ErrProviderStatus}
 	}
 	d, err := svc.Begin(context.Background(), req)
@@ -249,7 +252,7 @@ func TestDispatchIncompleteStreamFails(t *testing.T) {
 	svc, store, sender := newServiceHarness(t, testConfig(), nil)
 	req := testStartRequest(t, testCall(t), validRequestBytes(t))
 	store.put(req)
-	sender.action = func(context.Context, []byte, deepseek.DeltaFunc, deepseek.ToolCallFunc) *deepseek.StreamResult {
+	sender.action = func(context.Context, []byte, deepseek.DeltaFunc, deepseek.ReasoningDeltaFunc, deepseek.ToolCallFunc) *deepseek.StreamResult {
 		return &deepseek.StreamResult{Status: deepseek.StreamIncomplete, Err: deepseek.ErrIncomplete}
 	}
 	d, err := svc.Begin(context.Background(), req)
@@ -269,7 +272,7 @@ func TestStopCancelsInFlightUpstream(t *testing.T) {
 
 	started := make(chan struct{})
 	canceled := make(chan struct{})
-	sender.action = func(ctx context.Context, _ []byte, onDelta deepseek.DeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult {
+	sender.action = func(ctx context.Context, _ []byte, onDelta deepseek.DeltaFunc, onReasoning deepseek.ReasoningDeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult {
 		_ = onDelta("first")
 		close(started)
 		<-ctx.Done()
@@ -315,7 +318,7 @@ func TestConcurrentSecondDispatchIsRejectedWithoutSecondUpstreamCall(t *testing.
 
 	firstStarted := make(chan struct{})
 	release := make(chan struct{})
-	sender.action = func(_ context.Context, _ []byte, onDelta deepseek.DeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult {
+	sender.action = func(_ context.Context, _ []byte, onDelta deepseek.DeltaFunc, onReasoning deepseek.ReasoningDeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult {
 		_ = onDelta("first")
 		close(firstStarted)
 		<-release
@@ -400,7 +403,7 @@ func TestConcurrentStopAndCompletionDoesNotRewriteHistory(t *testing.T) {
 	// completed stream. Either way it must never report a completed call as
 	// stopped.
 	var wg sync.WaitGroup
-	sender.action = func(_ context.Context, _ []byte, onDelta deepseek.DeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult {
+	sender.action = func(_ context.Context, _ []byte, onDelta deepseek.DeltaFunc, onReasoning deepseek.ReasoningDeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult {
 		_ = onDelta("done")
 		return &deepseek.StreamResult{Status: deepseek.StreamCompleted, Response: completedResponse("done", nil)}
 	}
@@ -438,7 +441,7 @@ func TestDispatchProjectsToolCallFragmentsWithoutExecuting(t *testing.T) {
 	svc, store, sender := newServiceHarness(t, testConfig(), nil)
 	req := testStartRequest(t, testCall(t), validRequestBytes(t))
 	store.put(req)
-	sender.action = func(_ context.Context, _ []byte, onDelta deepseek.DeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult {
+	sender.action = func(_ context.Context, _ []byte, onDelta deepseek.DeltaFunc, onReasoning deepseek.ReasoningDeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult {
 		if err := onDelta("Let me look."); err != nil {
 			return &deepseek.StreamResult{Status: deepseek.StreamFailed, Err: err}
 		}
@@ -562,7 +565,7 @@ func TestDispatchTruncatedAfterToolCallFragmentsIsInterruptedNotCompleted(t *tes
 	svc, store, sender := newServiceHarness(t, testConfig(), nil)
 	req := testStartRequest(t, testCall(t), validRequestBytes(t))
 	store.put(req)
-	sender.action = func(_ context.Context, _ []byte, _ deepseek.DeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult {
+	sender.action = func(_ context.Context, _ []byte, _ deepseek.DeltaFunc, onReasoning deepseek.ReasoningDeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult {
 		_ = onToolCall(deepseek.ToolCallDelta{Index: 0, ID: "call_a", Type: deepseek.ToolTypeFunction, Name: "read_file"})
 		_ = onToolCall(deepseek.ToolCallDelta{Index: 0, Arguments: `{"path":"a`})
 		return &deepseek.StreamResult{Status: deepseek.StreamTruncated, Err: deepseek.ErrTruncated}

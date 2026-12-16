@@ -39,9 +39,17 @@ VERA_ROUTER_PG_DSN='postgres://user@127.0.0.1:PORT/vera_router?sslmode=disable' 
 |---|---|
 | 受管调用 v1 | `start`（P1 准入，durable 一次）与 `lookup`（按调用身份查原） |
 | 模型供方协议 | Chat Completions 编解码（`internal/deepseek`），不新增第二协议 |
+| thinking / effort | 显式 `thinking.type`（默认 disabled）与 `reasoning_effort`（仅 enabled 时接受 low/high/max）；内部 `reasoning.delta` 投影与 usage 细分；不声明供方 server tools |
 | 开发模型链 | 固定本机配置下直连供方的最小链（`internal/modelchain`），配置不全时 dispatch 前拒绝 |
 | 开发 stub | `POST /dev/synthetic/chat` 返回明确标注的合成响应，证明 codec/wiring 能对上 |
 | 持久化 | PostgreSQL（pgx v5）为主；无 DSN 时 SQLite bootstrap |
+
+## Thinking and effort
+
+- 请求仍由受信调用方构造并携带 `thinking.type`；`disabled` 不带 `reasoning_effort`，`enabled` 必须带 `low`/`high`/`max` 之一。其他值（含 `none`、`medium`、`ultra`、`minimal`、`xhigh` 及未知别名）在本地拒绝，不依赖供方宽容。`deepseek_web_search` / `deepseek_read_url` 等服务端工具类型在本地拒绝，不声明自动联网。
+- `VERA_ROUTER_DEEPSEEK_THINKING` 为受信能力闸：缺省或 `disabled` 只接受显式 disabled 请求；`enabled` 允许带合法 effort 的 enabled 请求，同时仍接受显式 disabled 的辅助调用（如 title/summary）。具体 effort 由受信调用方在请求字节中携带，Router 只校验不改写。
+- Router→Agent 的内部投影只在 enabled 时新增 `reasoning.delta`（`delta` 为原始推理片段）并在 `call.completed` 携带最终 `reasoning_content`；`call.completed` 还携带 `requested_model`、`served_model`、`system_fingerprint`，usage 保留 `completion_tokens_details.reasoning_tokens`、`prompt_cache_hit_tokens`、`prompt_cache_miss_tokens`、`prompt_tokens_details.cached_tokens` 的存在位（缺失为 unknown，显式 0 保留）。disabled 下即使供方返回 reasoning 也不投影。
+- 未建模的非空响应字段不会被静默当成功：Router 以 `call.failed` + `unsupported_response_field` 结束，并携带只含 `path`/`length`/`sha256` 的有界 `diagnostics`（不落原文）。`finish_reason=aborted` 或 `insufficient_system_resource` 投影为 `call.interrupted`（`reason`/`finish_reason` 为原值），不是 completed 也不是 decode_error。这些事件只存在于 Router→Agent 内部 wire，不新增公开 Client 事件。
 
 ## Limits and non-goals
 

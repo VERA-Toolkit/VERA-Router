@@ -35,6 +35,12 @@ const maxToolCallsPerChoice = 256
 // authoritative when the status is StreamCompleted.
 type DeltaFunc func(delta string) error
 
+// ReasoningDeltaFunc receives one assistant reasoning fragment as it is decoded,
+// in stream order, while the underlying reader is still being consumed.
+// Returning an error aborts the read and is reported as StreamFailed. Reasoning
+// fragments never travel through DeltaFunc or the content delta channel.
+type ReasoningDeltaFunc func(delta string) error
+
 // ToolCallDelta is one provider tool-call fragment in stream order. ID, Type,
 // Name and Arguments are the raw fragments carried by this chunk; any of them
 // may be empty. The codec never parses, completes or executes arguments: a
@@ -63,9 +69,10 @@ const (
 // StreamResult is the outcome of DecodeStream. Response is authoritative only
 // when Status is StreamCompleted.
 type StreamResult struct {
-	Status   StreamStatus
-	Response *Response
-	Err      error
+	Status      StreamStatus
+	Response    *Response
+	Err         error
+	Diagnostics []FieldDiagnostic
 }
 
 // DecodeStream reads an SSE stream of Chat Completions chunks and assembles
@@ -79,26 +86,34 @@ type StreamResult struct {
 // callback observes raw fragments, never usage, provider errors or a parsed
 // tool argument.
 func DecodeStreamWithDelta(r io.Reader, onDelta DeltaFunc) *StreamResult {
-	return decodeStream(r, onDelta, nil)
+	return decodeStream(r, onDelta, nil, nil)
 }
 
 // DecodeStreamWithCallbacks is DecodeStreamWithDelta plus a per-fragment
 // tool-call callback. Either callback may be nil.
 func DecodeStreamWithCallbacks(r io.Reader, onDelta DeltaFunc, onToolCall ToolCallFunc) *StreamResult {
-	return decodeStream(r, onDelta, onToolCall)
+	return decodeStream(r, onDelta, nil, onToolCall)
+}
+
+// DecodeStreamWithReasoning is DecodeStreamWithCallbacks plus an independent
+// per-fragment reasoning callback. Reasoning fragments are also accumulated into
+// Response.Choices[].Message.ReasoningContent; either callback may be nil.
+func DecodeStreamWithReasoning(r io.Reader, onDelta DeltaFunc, onReasoning ReasoningDeltaFunc, onToolCall ToolCallFunc) *StreamResult {
+	return decodeStream(r, onDelta, onReasoning, onToolCall)
 }
 
 // DecodeStream assembles an SSE stream of Chat Completions chunks into one
 // response.
 func DecodeStream(r io.Reader) *StreamResult {
-	return decodeStream(r, nil, nil)
+	return decodeStream(r, nil, nil, nil)
 }
 
-func decodeStream(r io.Reader, onDelta DeltaFunc, onToolCall ToolCallFunc) *StreamResult {
+func decodeStream(r io.Reader, onDelta DeltaFunc, onReasoning ReasoningDeltaFunc, onToolCall ToolCallFunc) *StreamResult {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), maxStreamLineBytes)
 	a := newAssembler()
 	a.onDelta = onDelta
+	a.onReasoning = onReasoning
 	a.onToolCall = onToolCall
 	var data []string
 
@@ -152,21 +167,25 @@ func hasSSEField(line string) bool {
 }
 
 type assembler struct {
-	id         string
-	created    int64
-	model      string
-	choices    []*choiceBuilder
-	usage      *Usage
-	done       bool
-	failed     error
-	onDelta    DeltaFunc
-	onToolCall ToolCallFunc
+	id                string
+	created           int64
+	model             string
+	systemFingerprint string
+	choices           []*choiceBuilder
+	usage             *Usage
+	diag              *diagnosticCollector
+	done              bool
+	failed            error
+	onDelta           DeltaFunc
+	onReasoning       ReasoningDeltaFunc
+	onToolCall        ToolCallFunc
 }
 
 type choiceBuilder struct {
 	index        int
 	role         string
 	content      strings.Builder
+	reasoning    strings.Builder
 	tools        []*toolCallBuilder
 	finishReason string
 	touched      bool
@@ -181,7 +200,7 @@ type toolCallBuilder struct {
 	touched bool
 }
 
-func newAssembler() *assembler { return &assembler{} }
+func newAssembler() *assembler { return &assembler{diag: newDiagnosticCollector()} }
 
 func (a *assembler) fail(err error) *StreamResult {
 	a.failed = err
@@ -190,6 +209,7 @@ func (a *assembler) fail(err error) *StreamResult {
 
 func (a *assembler) result() *StreamResult {
 	res := &StreamResult{Response: a.build()}
+	res.Diagnostics = res.Response.Diagnostics
 	switch {
 	case a.failed != nil:
 		res.Status = StreamFailed
@@ -242,6 +262,7 @@ func (a *assembler) feed(payload string) error {
 	if ch.Object != ObjectCompletionChunk {
 		return fmt.Errorf("%w: object %q", ErrUnsupported, ch.Object)
 	}
+	a.diag.addAll(scanStreamChunkDiagnostics([]byte(payload)))
 	return a.merge(&ch)
 }
 
@@ -251,6 +272,9 @@ func (a *assembler) merge(ch *streamChunk) error {
 	}
 	if a.model == "" {
 		a.model = ch.Model
+	}
+	if a.systemFingerprint == "" {
+		a.systemFingerprint = ch.SystemFingerprint
 	}
 	if a.created == 0 {
 		a.created = ch.Created
@@ -272,6 +296,12 @@ func (a *assembler) merge(ch *streamChunk) error {
 		cb.touched = true
 		if err := mergeField(&cb.role, cc.Delta.Role, "choice role"); err != nil {
 			return err
+		}
+		cb.reasoning.WriteString(cc.Delta.ReasoningContent)
+		if cc.Delta.ReasoningContent != "" && a.onReasoning != nil {
+			if err := a.onReasoning(cc.Delta.ReasoningContent); err != nil {
+				return err
+			}
 		}
 		cb.content.WriteString(cc.Delta.Content)
 		if cc.Delta.Content != "" && a.onDelta != nil {
@@ -371,17 +401,21 @@ func (cb *choiceBuilder) mergeToolCall(tc streamToolCall) error {
 
 func (a *assembler) build() *Response {
 	resp := &Response{
-		ID:      a.id,
-		Object:  ObjectCompletion,
-		Created: a.created,
-		Model:   a.model,
-		Usage:   a.usage,
+		ID:                a.id,
+		Object:            ObjectCompletion,
+		Created:           a.created,
+		Model:             a.model,
+		SystemFingerprint: a.systemFingerprint,
+		Usage:             a.usage,
+	}
+	if len(a.diag.items) > 0 {
+		resp.Diagnostics = append([]FieldDiagnostic(nil), a.diag.items...)
 	}
 	for _, cb := range a.choices {
 		if !cb.touched {
 			continue
 		}
-		msg := Message{Role: cb.role, Content: cb.content.String()}
+		msg := Message{Role: cb.role, Content: cb.content.String(), ReasoningContent: cb.reasoning.String()}
 		for _, tb := range cb.tools {
 			if !tb.touched {
 				continue
@@ -403,12 +437,13 @@ func (a *assembler) build() *Response {
 
 // streamChunk is one SSE data payload.
 type streamChunk struct {
-	ID      string              `json:"id"`
-	Object  string              `json:"object"`
-	Created int64               `json:"created"`
-	Model   string              `json:"model"`
-	Choices []streamChunkChoice `json:"choices"`
-	Usage   *Usage              `json:"usage"`
+	ID                string              `json:"id"`
+	Object            string              `json:"object"`
+	Created           int64               `json:"created"`
+	Model             string              `json:"model"`
+	SystemFingerprint string              `json:"system_fingerprint,omitempty"`
+	Choices           []streamChunkChoice `json:"choices"`
+	Usage             *Usage              `json:"usage"`
 }
 
 type streamChunkChoice struct {
@@ -418,9 +453,10 @@ type streamChunkChoice struct {
 }
 
 type streamDelta struct {
-	Role      string           `json:"role,omitempty"`
-	Content   string           `json:"content,omitempty"`
-	ToolCalls []streamToolCall `json:"tool_calls,omitempty"`
+	Role             string           `json:"role,omitempty"`
+	Content          string           `json:"content,omitempty"`
+	ReasoningContent string           `json:"reasoning_content,omitempty"`
+	ToolCalls        []streamToolCall `json:"tool_calls,omitempty"`
 }
 
 type streamToolCall struct {

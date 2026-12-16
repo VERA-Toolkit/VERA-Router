@@ -90,7 +90,7 @@ func TestHTTPSenderSendsOriginalBytesVerbatim(t *testing.T) {
 	result := sender.Stream(context.Background(), requestBody, func(delta string) error {
 		deltas = append(deltas, delta)
 		return nil
-	}, nil)
+	}, nil, nil)
 	if result.Status != deepseek.StreamCompleted {
 		t.Fatalf("status = %v (err %v); want completed", result.Status, result.Err)
 	}
@@ -167,7 +167,7 @@ func TestHTTPSenderForwardsToolCallFragments(t *testing.T) {
 
 	sender := NewHTTPSender(Config{BaseURL: srv.URL, APIKey: testSecret, Model: "deepseek-flash"})
 	var fragments []deepseek.ToolCallDelta
-	result := sender.Stream(context.Background(), requestBytes(t, nil), nil, func(fragment deepseek.ToolCallDelta) error {
+	result := sender.Stream(context.Background(), requestBytes(t, nil), nil, nil, func(fragment deepseek.ToolCallDelta) error {
 		fragments = append(fragments, fragment)
 		return nil
 	})
@@ -198,7 +198,7 @@ func TestHTTPSenderClassifiesProviderErrorStatus(t *testing.T) {
 	defer srv.Close()
 
 	sender := NewHTTPSender(Config{BaseURL: srv.URL, APIKey: testSecret})
-	result := sender.Stream(context.Background(), requestBytes(t, nil), nil, nil)
+	result := sender.Stream(context.Background(), requestBytes(t, nil), nil, nil, nil)
 	if result.Status != deepseek.StreamFailed {
 		t.Fatalf("status = %v; want failed", result.Status)
 	}
@@ -221,7 +221,7 @@ func TestHTTPSenderRejectsNonStreamResponse(t *testing.T) {
 	defer srv.Close()
 
 	sender := NewHTTPSender(Config{BaseURL: srv.URL, APIKey: testSecret})
-	result := sender.Stream(context.Background(), requestBytes(t, nil), nil, nil)
+	result := sender.Stream(context.Background(), requestBytes(t, nil), nil, nil, nil)
 	if result.Status != deepseek.StreamFailed || !errors.Is(result.Err, ErrProviderContentType) {
 		t.Fatalf("result = (%v,%v); want a content-type failure", result.Status, result.Err)
 	}
@@ -250,7 +250,7 @@ func TestHTTPSenderCancelAbortsInFlightRequest(t *testing.T) {
 				close(firstDelta)
 			}
 			return nil
-		}, nil)
+		}, nil, nil)
 	}()
 	select {
 	case <-firstDelta:
@@ -281,7 +281,7 @@ func TestHTTPSenderDoesNotFollowProviderRedirect(t *testing.T) {
 	defer origin.Close()
 
 	sender := NewHTTPSender(Config{BaseURL: origin.URL, APIKey: testSecret})
-	result := sender.Stream(context.Background(), requestBytes(t, nil), nil, nil)
+	result := sender.Stream(context.Background(), requestBytes(t, nil), nil, nil, nil)
 	if result.Status != deepseek.StreamFailed || !errors.Is(result.Err, ErrProviderStatus) {
 		t.Fatalf("result = (%v,%v); want a provider status failure on the redirect", result.Status, result.Err)
 	}
@@ -292,7 +292,7 @@ func TestHTTPSenderDoesNotFollowProviderRedirect(t *testing.T) {
 
 func TestHTTPSenderWithoutCredentialFailsClosed(t *testing.T) {
 	sender := NewHTTPSender(Config{BaseURL: "https://api.deepseek.com"})
-	result := sender.Stream(context.Background(), requestBytes(t, nil), nil, nil)
+	result := sender.Stream(context.Background(), requestBytes(t, nil), nil, nil, nil)
 	if result.Status != deepseek.StreamFailed || !errors.Is(result.Err, ErrConfiguration) {
 		t.Fatalf("result = (%v,%v); want a configuration failure", result.Status, result.Err)
 	}

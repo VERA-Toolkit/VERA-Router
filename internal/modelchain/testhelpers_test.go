@@ -142,17 +142,17 @@ type fakeSender struct {
 	mu       sync.Mutex
 	calls    int
 	requests [][]byte
-	action   func(ctx context.Context, request []byte, onDelta deepseek.DeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult
+	action   func(ctx context.Context, request []byte, onDelta deepseek.DeltaFunc, onReasoning deepseek.ReasoningDeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult
 }
 
-func (f *fakeSender) Stream(ctx context.Context, request []byte, onDelta deepseek.DeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult {
+func (f *fakeSender) Stream(ctx context.Context, request []byte, onDelta deepseek.DeltaFunc, onReasoning deepseek.ReasoningDeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult {
 	f.mu.Lock()
 	f.calls++
 	f.requests = append(f.requests, append([]byte(nil), request...))
 	action := f.action
 	f.mu.Unlock()
 	if action != nil {
-		return action(ctx, request, onDelta, onToolCall)
+		return action(ctx, request, onDelta, onReasoning, onToolCall)
 	}
 	if err := onDelta("ok"); err != nil {
 		return &deepseek.StreamResult{Status: deepseek.StreamFailed, Err: err}

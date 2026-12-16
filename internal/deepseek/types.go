@@ -73,9 +73,10 @@ type Message struct {
 	Role    string `json:"role"`
 	Content string `json:"content"`
 	// ReasoningContent is the provider's first-class assistant reasoning field,
-	// separate from Content and ToolCalls. omitempty never fabricates an empty
-	// string for a message that did not carry reasoning.
-	ReasoningContent string     `json:"reasoning_content,omitempty"`
+	// separate from Content and ToolCalls. The pointer preserves field
+	// presence: nil means the key was absent (never fabricated), while a
+	// non-nil pointer to "" is an explicitly reported empty reasoning string.
+	ReasoningContent *string    `json:"reasoning_content,omitempty"`
 	ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
 	ToolCallID       string     `json:"tool_call_id,omitempty"`
 }
@@ -96,8 +97,12 @@ type FunctionDef struct {
 
 // ToolCall is a complete tool invocation proposed by the model.
 type ToolCall struct {
-	ID       string       `json:"id"`
-	Type     string       `json:"type"`
+	ID   string `json:"id"`
+	Type string `json:"type"`
+	// Index is the provider's non-stream tool-call ordering field when present.
+	// It is optional and omitted on re-encode when zero so assistant history
+	// requests keep their existing shape.
+	Index    int          `json:"index,omitempty"`
 	Function FunctionCall `json:"function"`
 }
 
@@ -140,28 +145,30 @@ type Choice struct {
 	FinishReason string  `json:"finish_reason"`
 }
 
-// Usage reports token counts. A nil pointer means the provider did not report
-// that value (unknown, never zero). Pointer detail fields keep a reported zero
-// distinct from an absent field or absent details object. reasoning_tokens is
-// a completion breakdown and is never added to CompletionTokens or TotalTokens.
+// Usage reports token counts. Every count is optional: a nil pointer (omitted
+// on the wire) means the provider did not report that value (unknown, never
+// zero), while a non-nil pointer to zero is an explicit reported zero. A
+// reported usage:{} object therefore carries three nil totals, not zeros.
+// reasoning_tokens is a completion breakdown and is never added to
+// CompletionTokens or TotalTokens.
 type Usage struct {
-	PromptTokens            int                      `json:"prompt_tokens"`
-	CompletionTokens        int                      `json:"completion_tokens"`
-	TotalTokens             int                      `json:"total_tokens"`
+	PromptTokens            *int64                   `json:"prompt_tokens,omitempty"`
+	CompletionTokens        *int64                   `json:"completion_tokens,omitempty"`
+	TotalTokens             *int64                   `json:"total_tokens,omitempty"`
 	PromptTokensDetails     *PromptTokensDetails     `json:"prompt_tokens_details,omitempty"`
 	CompletionTokensDetails *CompletionTokensDetails `json:"completion_tokens_details,omitempty"`
-	PromptCacheHitTokens    *int                     `json:"prompt_cache_hit_tokens,omitempty"`
-	PromptCacheMissTokens   *int                     `json:"prompt_cache_miss_tokens,omitempty"`
+	PromptCacheHitTokens    *int64                   `json:"prompt_cache_hit_tokens,omitempty"`
+	PromptCacheMissTokens   *int64                   `json:"prompt_cache_miss_tokens,omitempty"`
 }
 
 // PromptTokensDetails reports the provider-documented prompt cache detail.
 type PromptTokensDetails struct {
-	CachedTokens *int `json:"cached_tokens,omitempty"`
+	CachedTokens *int64 `json:"cached_tokens,omitempty"`
 }
 
 // CompletionTokensDetails reports the provider's completion token breakdown.
 type CompletionTokensDetails struct {
-	ReasoningTokens *int `json:"reasoning_tokens,omitempty"`
+	ReasoningTokens *int64 `json:"reasoning_tokens,omitempty"`
 }
 
 // ErrorObject is the provider error envelope body.
@@ -205,10 +212,7 @@ func (r *Request) Validate() error {
 // more values than this; legality is never delegated to the provider.
 func (r *Request) validateThinking() error {
 	if r.Thinking == nil {
-		if r.ReasoningEffort != "" {
-			return fmt.Errorf("%w: reasoning_effort requires an explicit thinking switch", ErrInvalidRequest)
-		}
-		return nil
+		return fmt.Errorf("%w: thinking switch is required", ErrInvalidRequest)
 	}
 	if err := r.Thinking.Validate(); err != nil {
 		return fmt.Errorf("thinking: %w", err)
@@ -216,6 +220,11 @@ func (r *Request) validateThinking() error {
 	if r.Thinking.Type == ThinkingTypeDisabled {
 		if r.ReasoningEffort != "" {
 			return fmt.Errorf("%w: reasoning_effort must not be sent when thinking is disabled", ErrInvalidRequest)
+		}
+		for i := range r.Messages {
+			if r.Messages[i].ReasoningContent != nil {
+				return fmt.Errorf("%w: messages[%d]: reasoning_content must not be sent when thinking is disabled", ErrInvalidRequest, i)
+			}
 		}
 		return nil
 	}
@@ -236,7 +245,7 @@ func (m *Message) Validate() error {
 	if m.Role == RoleTool && m.ToolCallID == "" {
 		return fmt.Errorf("%w: tool message missing tool_call_id", ErrInvalidRequest)
 	}
-	if m.ReasoningContent != "" && m.Role != RoleAssistant {
+	if m.ReasoningContent != nil && m.Role != RoleAssistant {
 		return fmt.Errorf("%w: reasoning_content is only valid on assistant messages", ErrInvalidRequest)
 	}
 	for i := range m.ToolCalls {

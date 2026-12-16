@@ -9,6 +9,8 @@ import (
 	"testing"
 )
 
+func strPtr(s string) *string { return &s }
+
 func enabledRequest(effort string) *Request {
 	return &Request{
 		Model:           defaultModel,
@@ -35,7 +37,7 @@ func TestEncodeRequestEnabledThinkingRoundTrip(t *testing.T) {
 				{
 					Role:             RoleAssistant,
 					Content:          "final answer",
-					ReasoningContent: "private chain of thought",
+					ReasoningContent: strPtr("private chain of thought"),
 					ToolCalls: []ToolCall{{
 						ID: "call_1", Type: ToolTypeFunction,
 						Function: FunctionCall{Name: "read_file", Arguments: `{"path":"a"}`},
@@ -78,8 +80,8 @@ func TestEncodeRequestEnabledThinkingRoundTrip(t *testing.T) {
 			if decoded.Thinking == nil || decoded.Thinking.Type != ThinkingTypeEnabled || decoded.ReasoningEffort != effort {
 				t.Fatalf("decoded thinking/effort = %+v/%q", decoded.Thinking, decoded.ReasoningEffort)
 			}
-			if decoded.Messages[1].ReasoningContent != "private chain of thought" {
-				t.Fatalf("decoded reasoning_content = %q", decoded.Messages[1].ReasoningContent)
+			if got := decoded.Messages[1].ReasoningContent; got == nil || *got != "private chain of thought" {
+				t.Fatalf("decoded reasoning_content = %v", got)
 			}
 		})
 	}
@@ -102,6 +104,80 @@ func TestEncodeDisabledRequestCarriesNoEffortOrReasoning(t *testing.T) {
 	}
 	if strings.Contains(string(data), "reasoning_content") {
 		t.Fatalf("request fabricated reasoning_content: %s", data)
+	}
+}
+
+func TestRequestRequiresExplicitThinking(t *testing.T) {
+	const body = `{"model":"deepseek-flash","messages":[{"role":"user","content":"hi"}]}`
+	if _, err := DecodeRequest([]byte(body)); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("DecodeRequest(no thinking) = %v; want ErrInvalidRequest", err)
+	}
+	req := &Request{Model: defaultModel, Messages: []Message{{Role: RoleUser, Content: "hello"}}}
+	if _, err := EncodeRequest(req); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("EncodeRequest(no thinking) = %v; want ErrInvalidRequest", err)
+	}
+}
+
+func TestDisabledRequestRejectsAnyReasoningContentPresence(t *testing.T) {
+	for _, content := range []string{`""`, `"thought"`} {
+		t.Run(content, func(t *testing.T) {
+			body := `{"model":"deepseek-flash","messages":[{"role":"assistant","content":"x","reasoning_content":` + content + `}],"thinking":{"type":"disabled"}}`
+			if _, err := DecodeRequest([]byte(body)); !errors.Is(err, ErrInvalidRequest) {
+				t.Fatalf("DecodeRequest = %v; want ErrInvalidRequest", err)
+			}
+		})
+	}
+	for _, content := range []string{"", "thought"} {
+		t.Run("encode_"+content, func(t *testing.T) {
+			req := &Request{
+				Model: defaultModel,
+				Messages: []Message{{
+					Role: RoleAssistant, Content: "x", ReasoningContent: strPtr(content),
+				}},
+				Thinking: ThinkingDisabled(),
+			}
+			if _, err := EncodeRequest(req); !errors.Is(err, ErrInvalidRequest) {
+				t.Fatalf("EncodeRequest = %v; want ErrInvalidRequest", err)
+			}
+		})
+	}
+}
+
+func TestResponseReasoningContentPresenceDistinguishesEmptyFromAbsent(t *testing.T) {
+	present, err := DecodeResponse([]byte(`{
+		"id":"c1","object":"chat.completion","created":1,"model":"deepseek-flash",
+		"choices":[{"index":0,"message":{"role":"assistant","content":"hi","reasoning_content":""},"finish_reason":"stop"}]
+	}`))
+	if err != nil {
+		t.Fatalf("DecodeResponse(present empty): %v", err)
+	}
+	rc := present.Choices[0].Message.ReasoningContent
+	if rc == nil || *rc != "" {
+		t.Fatalf("present empty reasoning_content = %v; want non-nil pointer to empty string", rc)
+	}
+	encoded, err := json.Marshal(present.Choices[0].Message)
+	if err != nil {
+		t.Fatalf("marshal present message: %v", err)
+	}
+	if !strings.Contains(string(encoded), `"reasoning_content":""`) {
+		t.Fatalf("present empty reasoning_content was lost on marshal: %s", encoded)
+	}
+	absent, err := DecodeResponse([]byte(`{
+		"id":"c1","object":"chat.completion","created":1,"model":"deepseek-flash",
+		"choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]
+	}`))
+	if err != nil {
+		t.Fatalf("DecodeResponse(absent): %v", err)
+	}
+	if absent.Choices[0].Message.ReasoningContent != nil {
+		t.Fatalf("absent reasoning_content = %v; want nil", absent.Choices[0].Message.ReasoningContent)
+	}
+	encodedAbsent, err := json.Marshal(absent.Choices[0].Message)
+	if err != nil {
+		t.Fatalf("marshal absent message: %v", err)
+	}
+	if strings.Contains(string(encodedAbsent), "reasoning_content") {
+		t.Fatalf("absent reasoning_content was fabricated: %s", encodedAbsent)
 	}
 }
 
@@ -166,13 +242,17 @@ func TestEncodeRequestRejectsIllegalEffectiveThinking(t *testing.T) {
 func TestMessageReasoningContentOnlyOnAssistant(t *testing.T) {
 	for _, role := range []string{RoleSystem, RoleUser, RoleTool} {
 		t.Run(role, func(t *testing.T) {
-			msg := Message{Role: role, Content: "x", ReasoningContent: "secret", ToolCallID: "call_1"}
+			msg := Message{Role: role, Content: "x", ReasoningContent: strPtr("secret"), ToolCallID: "call_1"}
 			if err := msg.Validate(); !errors.Is(err, ErrInvalidRequest) {
 				t.Fatalf("Validate = %v; want ErrInvalidRequest", err)
 			}
+			empty := Message{Role: role, Content: "x", ReasoningContent: strPtr(""), ToolCallID: "call_1"}
+			if err := empty.Validate(); !errors.Is(err, ErrInvalidRequest) {
+				t.Fatalf("Validate(empty present) = %v; want ErrInvalidRequest", err)
+			}
 		})
 	}
-	assistant := Message{Role: RoleAssistant, Content: "x", ReasoningContent: "thought"}
+	assistant := Message{Role: RoleAssistant, Content: "x", ReasoningContent: strPtr("thought")}
 	data, err := json.Marshal(assistant)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
@@ -230,8 +310,8 @@ func TestDecodeResponseReasoningContent(t *testing.T) {
 		t.Fatalf("DecodeResponse: %v", err)
 	}
 	msg := resp.Choices[0].Message
-	if msg.ReasoningContent != "first thought\nsecond thought" {
-		t.Fatalf("reasoning_content = %q", msg.ReasoningContent)
+	if msg.ReasoningContent == nil || *msg.ReasoningContent != "first thought\nsecond thought" {
+		t.Fatalf("reasoning_content = %v", msg.ReasoningContent)
 	}
 	if msg.Content != "answer" {
 		t.Fatalf("content = %q; reasoning must stay separate", msg.Content)
@@ -255,8 +335,8 @@ func TestDecodeResponseWithoutReasoningDoesNotFabricate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DecodeResponse: %v", err)
 	}
-	if resp.Choices[0].Message.ReasoningContent != "" {
-		t.Fatalf("reasoning_content = %q; want empty/absent", resp.Choices[0].Message.ReasoningContent)
+	if resp.Choices[0].Message.ReasoningContent != nil {
+		t.Fatalf("reasoning_content = %q; want absent (nil)", *resp.Choices[0].Message.ReasoningContent)
 	}
 	encoded, err := json.Marshal(resp.Choices[0].Message)
 	if err != nil {

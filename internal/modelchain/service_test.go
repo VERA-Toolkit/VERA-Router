@@ -76,7 +76,7 @@ func TestBeginRejectsBeforeAnyUpstreamSend(t *testing.T) {
 		{name: "model is not the configured model", mutate: func(r *deepseek.Request) { r.Model = "other-model" }},
 		{name: "streaming is not enabled", mutate: func(r *deepseek.Request) { r.Stream = false }},
 		{name: "stream usage is not enabled", mutate: func(r *deepseek.Request) { r.StreamOptions = nil }},
-		{name: "thinking is not explicitly disabled", mutate: func(r *deepseek.Request) { r.Thinking = nil }},
+		{name: "thinking is not explicitly disabled", bytes: func(*testing.T) []byte { return rawChatRequest("", "", "") }},
 		{name: "request enables thinking while trusted config keeps it disabled", mutate: func(r *deepseek.Request) {
 			r.Thinking = deepseek.ThinkingEnabled()
 			r.ReasoningEffort = deepseek.ReasoningEffortLow
@@ -122,7 +122,7 @@ func TestDispatchSendsAdmittedBytesVerbatimAndProjectsStream(t *testing.T) {
 	svc, store, sender := newServiceHarness(t, testConfig(), nil)
 	req := testStartRequest(t, testCall(t), requestBytes(t, nil))
 	store.put(req)
-	usage := &deepseek.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15}
+	usage := &deepseek.Usage{PromptTokens: intPtr(10), CompletionTokens: intPtr(5), TotalTokens: intPtr(15)}
 	sender.action = func(_ context.Context, _ []byte, onDelta deepseek.DeltaFunc, onReasoning deepseek.ReasoningDeltaFunc, onToolCall deepseek.ToolCallFunc) *deepseek.StreamResult {
 		_ = onDelta("Hel")
 		_ = onDelta("lo")

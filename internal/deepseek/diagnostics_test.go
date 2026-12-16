@@ -39,8 +39,8 @@ func TestDecodeResponseReportsUnknownFieldMetadataOnly(t *testing.T) {
 	if got := resp.Choices[0].Message.Content; got != "hi" {
 		t.Fatalf("content = %q; known fields must still decode", got)
 	}
-	if got := resp.Choices[0].Message.ReasoningContent; got != "r" {
-		t.Fatalf("reasoning_content = %q; known fields must still decode", got)
+	if got := resp.Choices[0].Message.ReasoningContent; got == nil || *got != "r" {
+		t.Fatalf("reasoning_content = %v; known fields must still decode", got)
 	}
 	diags := resp.Diagnostics
 	if len(diags) != 3 {
@@ -59,6 +59,136 @@ func TestDecodeResponseReportsUnknownFieldMetadataOnly(t *testing.T) {
 	for _, raw := range []string{"secret-raw", `{"a":1}`, "future_usage\":123"} {
 		if strings.Contains(string(encoded), raw) {
 			t.Fatalf("diagnostics leaked raw value %q: %s", raw, encoded)
+		}
+	}
+}
+
+func TestResponseToolCallIndexIsKnownField(t *testing.T) {
+	resp, err := DecodeResponse([]byte(`{
+		"id":"c1","object":"chat.completion","created":1,"model":"deepseek-flash",
+		"choices":[{"index":0,"message":{"role":"assistant","content":"",
+			"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{}"}}]},
+			"finish_reason":"tool_calls"}],
+		"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}
+	}`))
+	if err != nil {
+		t.Fatalf("DecodeResponse: %v", err)
+	}
+	if len(resp.Diagnostics) != 0 {
+		t.Fatalf("diagnostics = %+v; non-stream tool_calls index must be a known field", resp.Diagnostics)
+	}
+	calls := resp.Choices[0].Message.ToolCalls
+	if len(calls) != 1 || calls[0].ID != "call_1" || calls[0].Index != 0 {
+		t.Fatalf("tool_calls = %+v", calls)
+	}
+}
+
+func TestServerToolResponseFieldsAreDiagnosedNotAccepted(t *testing.T) {
+	d16 := `{
+		"id":"c1","object":"chat.completion","created":1,"model":"deepseek-flash","system_fingerprint":"fp",
+		"choices":[{"index":0,"message":{"role":"assistant","content":"answer","reasoning_content":"last step",
+			"server_tool_calls":[{"index":0,"kind":"deep_search","reasoning_content":"step","calls":[]}]},"finish_reason":"stop"}],
+		"usage":{"prompt_tokens":13401,"completion_tokens":453,"total_tokens":13854,
+			"prompt_tokens_details":{"cached_tokens":7936},"completion_tokens_details":{"reasoning_tokens":210},
+			"prompt_cache_hit_tokens":7936,"prompt_cache_miss_tokens":5465,
+			"server_tool_use":{"tool_search":1,"tool_fetch":1,"tool_image_search":0}}
+	}`
+	resp, err := DecodeResponse([]byte(d16))
+	if err != nil {
+		t.Fatalf("DecodeResponse(D16 shape): %v", err)
+	}
+	// Known fields still decode, but server-tool payloads are never accepted as
+	// ordinary results: each unmodeled non-null field is diagnosed.
+	if len(resp.Choices) != 1 || resp.Choices[0].Message.Content != "answer" {
+		t.Fatalf("known content did not decode: %+v", resp.Choices)
+	}
+	if len(resp.Diagnostics) != 2 {
+		t.Fatalf("diagnostics = %+v; want server_tool_calls and usage.server_tool_use", resp.Diagnostics)
+	}
+	serverCalls := diagnosticAt(t, resp.Diagnostics, "$.choices[0].message.server_tool_calls")
+	serverUse := diagnosticAt(t, resp.Diagnostics, "$.usage.server_tool_use")
+	if serverCalls.Length <= 0 || serverUse.Length <= 0 {
+		t.Fatalf("diagnostics lengths = %+v / %+v", serverCalls, serverUse)
+	}
+	encoded, err := json.Marshal(resp.Diagnostics)
+	if err != nil {
+		t.Fatalf("marshal diagnostics: %v", err)
+	}
+	for _, raw := range []string{"deep_search", "tool_search", "reasoning_content"} {
+		if strings.Contains(string(encoded), raw) {
+			t.Fatalf("diagnostics leaked server-tool payload %q: %s", raw, encoded)
+		}
+	}
+
+	d17 := `{
+		"id":"c2","object":"chat.completion","created":1,"model":"deepseek-flash","system_fingerprint":"fp",
+		"choices":[{"index":0,"message":{"role":"assistant","content":"answer",
+			"annotations":[{"type":"url_citation","url_citation":{"url":"https://example.test/x","title":"x"}}],
+			"server_tool_calls":[{"index":0,"kind":"search","calls":[]}]},"finish_reason":"stop"}],
+		"usage":{"prompt_tokens":8767,"completion_tokens":95,"total_tokens":8862,
+			"prompt_tokens_details":{"cached_tokens":0},"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":8767,
+			"server_tool_use":{"tool_search":3,"tool_fetch":0,"tool_image_search":0}}
+	}`
+	resp17, err := DecodeResponse([]byte(d17))
+	if err != nil {
+		t.Fatalf("DecodeResponse(D17 shape): %v", err)
+	}
+	if resp17.Choices[0].Message.ReasoningContent != nil {
+		t.Fatalf("D17-shaped response fabricated reasoning_content: %v", resp17.Choices[0].Message.ReasoningContent)
+	}
+	if len(resp17.Diagnostics) != 3 {
+		t.Fatalf("diagnostics = %+v; want annotations, server_tool_calls and usage.server_tool_use", resp17.Diagnostics)
+	}
+	diagnosticAt(t, resp17.Diagnostics, "$.choices[0].message.annotations")
+	diagnosticAt(t, resp17.Diagnostics, "$.choices[0].message.server_tool_calls")
+	diagnosticAt(t, resp17.Diagnostics, "$.usage.server_tool_use")
+	encoded17, err := json.Marshal(resp17.Diagnostics)
+	if err != nil {
+		t.Fatalf("marshal diagnostics: %v", err)
+	}
+	for _, raw := range []string{"url_citation", "example.test", "tool_search"} {
+		if strings.Contains(string(encoded17), raw) {
+			t.Fatalf("diagnostics leaked server-tool payload %q: %s", raw, encoded17)
+		}
+	}
+}
+
+func TestDiagnosticPathsEscapeProviderKeys(t *testing.T) {
+	body, err := json.Marshal(map[string]any{
+		"id": "c1", "object": "chat.completion", "created": 1, "model": "deepseek-flash",
+		"choices": []any{map[string]any{
+			"index":         0,
+			"message":       map[string]any{"role": "assistant", "content": "hi"},
+			"finish_reason": "stop",
+		}},
+		"future.bad key": 1,
+		"line\nfeed":     2,
+		`quote"key`:      3,
+	})
+	if err != nil {
+		t.Fatalf("marshal fixture: %v", err)
+	}
+	resp, err := DecodeResponse(body)
+	if err != nil {
+		t.Fatalf("DecodeResponse: %v", err)
+	}
+	if len(resp.Diagnostics) != 3 {
+		t.Fatalf("diagnostics = %+v; want 3", resp.Diagnostics)
+	}
+	wantPaths := []string{
+		`$["future.bad key"]`,
+		`$["line\nfeed"]`,
+		`$["quote\"key"]`,
+	}
+	for i, want := range wantPaths {
+		if resp.Diagnostics[i].Path != want {
+			t.Fatalf("diagnostic[%d].path = %q; want %q", i, resp.Diagnostics[i].Path, want)
+		}
+		if strings.ContainsAny(resp.Diagnostics[i].Path, "\n\r") {
+			t.Fatalf("diagnostic path contains a raw control character: %q", resp.Diagnostics[i].Path)
+		}
+		if len(resp.Diagnostics[i].Path) > maxDiagnosticPathBytes {
+			t.Fatalf("diagnostic path exceeds bound: %d", len(resp.Diagnostics[i].Path))
 		}
 	}
 }

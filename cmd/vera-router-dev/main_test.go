@@ -79,7 +79,7 @@ func TestDevHeadersMarkEveryResponse(t *testing.T) {
 }
 
 func TestSyntheticChatRouteIsLabelled(t *testing.T) {
-	const body = `{"model":"test-model","messages":[{"role":"user","content":"hello"}]}`
+	const body = `{"model":"test-model","messages":[{"role":"user","content":"hello"}],"thinking":{"type":"disabled"}}`
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+syntheticPath, handleSyntheticChat)

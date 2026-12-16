@@ -185,7 +185,7 @@ func TestDispatchWithoutProviderConfigRejectsButAdmissionStillWorks(t *testing.T
 func TestBuildMuxKeepsSyntheticRoute(t *testing.T) {
 	mux := buildMux(admission.NewService(openTestStore(t)), newModelChainService(openTestStore(t)))
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, syntheticPath, strings.NewReader("{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")))
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, syntheticPath, strings.NewReader("{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking\":{\"type\":\"disabled\"}}")))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("synthetic route = %d; want 200", rec.Code)
 	}

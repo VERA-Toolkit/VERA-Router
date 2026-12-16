@@ -142,8 +142,8 @@ func TestDecodeStreamReasoningEqualsNonStream(t *testing.T) {
 		t.Fatalf("tool fragments = %d; want 3", len(fragments))
 	}
 	msg := result.Response.Choices[0].Message
-	if msg.ReasoningContent != "First I think. Second I plan." || msg.Content != "Let me look." {
-		t.Fatalf("assembled reasoning/content = %q / %q", msg.ReasoningContent, msg.Content)
+	if msg.ReasoningContent == nil || *msg.ReasoningContent != "First I think. Second I plan." || msg.Content != "Let me look." {
+		t.Fatalf("assembled reasoning/content = %v / %q", msg.ReasoningContent, msg.Content)
 	}
 	if len(result.Diagnostics) != 0 {
 		t.Fatalf("diagnostics = %+v; want none", result.Diagnostics)
@@ -155,8 +155,8 @@ func TestDecodeStreamWithoutReasoningCallbackStillAccumulates(t *testing.T) {
 	if res.Status != StreamCompleted || res.Err != nil {
 		t.Fatalf("status=%v err=%v; want completed", res.Status, res.Err)
 	}
-	if got := res.Response.Choices[0].Message.ReasoningContent; got != "First I think. Second I plan." {
-		t.Fatalf("accumulated reasoning = %q", got)
+	if got := res.Response.Choices[0].Message.ReasoningContent; got == nil || *got != "First I think. Second I plan." {
+		t.Fatalf("accumulated reasoning = %v", got)
 	}
 }
 
@@ -177,8 +177,37 @@ func TestDecodeStreamReasoningAndContentInOneChunkStaySeparate(t *testing.T) {
 		t.Fatalf("reasoning=%v content=%v; channels must stay separate", reasoning, content)
 	}
 	msg := res.Response.Choices[0].Message
-	if msg.ReasoningContent != "r1r2" || msg.Content != "c1c2" {
-		t.Fatalf("assembled reasoning/content = %q / %q", msg.ReasoningContent, msg.Content)
+	if msg.ReasoningContent == nil || *msg.ReasoningContent != "r1r2" || msg.Content != "c1c2" {
+		t.Fatalf("assembled reasoning/content = %v / %q", msg.ReasoningContent, msg.Content)
+	}
+}
+
+func TestDecodeStreamReasoningContentPresenceDistinguishesEmptyFromAbsent(t *testing.T) {
+	presentBody := reasoningChunk(t, map[string]any{"role": "assistant", "reasoning_content": "", "content": "hi"}, nil) +
+		reasoningChunk(t, map[string]any{}, FinishReasonStop) + "data: [DONE]\n\n"
+	present := DecodeStream(strings.NewReader(presentBody))
+	if present.Status != StreamCompleted || present.Err != nil {
+		t.Fatalf("present status=%v err=%v", present.Status, present.Err)
+	}
+	rc := present.Response.Choices[0].Message.ReasoningContent
+	if rc == nil || *rc != "" {
+		t.Fatalf("stream present-empty reasoning_content = %v; want non-nil pointer to empty string", rc)
+	}
+	absentBody := reasoningChunk(t, map[string]any{"role": "assistant", "content": "hi"}, nil) +
+		reasoningChunk(t, map[string]any{}, FinishReasonStop) + "data: [DONE]\n\n"
+	absent := DecodeStream(strings.NewReader(absentBody))
+	if absent.Status != StreamCompleted || absent.Err != nil {
+		t.Fatalf("absent status=%v err=%v", absent.Status, absent.Err)
+	}
+	if absent.Response.Choices[0].Message.ReasoningContent != nil {
+		t.Fatalf("stream absent reasoning_content = %v; want nil", absent.Response.Choices[0].Message.ReasoningContent)
+	}
+	encoded, err := json.Marshal(absent.Response.Choices[0].Message)
+	if err != nil {
+		t.Fatalf("marshal absent message: %v", err)
+	}
+	if strings.Contains(string(encoded), "reasoning_content") {
+		t.Fatalf("stream fabricated reasoning_content for an absent key: %s", encoded)
 	}
 }
 

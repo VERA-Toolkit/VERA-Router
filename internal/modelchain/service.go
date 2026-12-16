@@ -128,6 +128,10 @@ func (s *Service) Begin(ctx context.Context, req admission.StartRequest) (*Dispa
 	if err != nil {
 		return nil, err
 	}
+	projectionVersion := projectionVersionFromContext(ctx)
+	if thinkingEnabled && projectionVersion < ProjectionVersionV2 {
+		return nil, fmt.Errorf("%w: thinking enabled requires projection version 2", ErrInvalidRequest)
+	}
 	if req.Deadline != nil && !req.Deadline.After(time.Now()) {
 		return nil, fmt.Errorf("%w: the immutable call deadline has expired", ErrInvalidRequest)
 	}
@@ -152,17 +156,18 @@ func (s *Service) Begin(ctx context.Context, req admission.StartRequest) (*Dispa
 	s.mu.Unlock()
 
 	return &Dispatch{
-		svc:             s,
-		key:             k,
-		call:            req.Call,
-		request:         req.Request,
-		deadline:        req.Deadline,
-		cfg:             cfg,
-		sender:          sender,
-		ctx:             runCtx,
-		flight:          fl,
-		thinkingEnabled: thinkingEnabled,
-		requestedModel:  cfg.Model,
+		svc:               s,
+		key:               k,
+		call:              req.Call,
+		request:           req.Request,
+		deadline:          req.Deadline,
+		cfg:               cfg,
+		sender:            sender,
+		ctx:               runCtx,
+		flight:            fl,
+		thinkingEnabled:   thinkingEnabled,
+		requestedModel:    cfg.Model,
+		projectionVersion: projectionVersion,
 	}, nil
 }
 
@@ -182,6 +187,8 @@ type Dispatch struct {
 	// an enabled snapshot may project reasoning into events.
 	thinkingEnabled bool
 	requestedModel  string
+	// projectionVersion is the negotiated Router-to-Agent SSE wire version.
+	projectionVersion int
 
 	finishOnce sync.Once
 }
@@ -195,7 +202,7 @@ func validateOriginalRequest(req admission.StartRequest, cfg Config) (bool, erro
 	}
 	decoded, err := deepseek.DecodeRequest(req.Request)
 	if err != nil {
-		return false, fmt.Errorf("%w: original request is not a valid Chat Completions request: %v", ErrInvalidRequest, err)
+		return false, fmt.Errorf("%w: original request is not a valid Chat Completions request: %w", ErrInvalidRequest, err)
 	}
 	if decoded.Model != cfg.Model {
 		return false, fmt.Errorf("%w: request model does not match the configured local model", ErrInvalidRequest)
@@ -253,6 +260,9 @@ func (d *Dispatch) Run(emit func(Event) error) {
 		if emit == nil {
 			emitErr = errors.New("modelchain: no event sink")
 			return emitErr
+		}
+		if e.ProjectionVersion == 0 {
+			e.ProjectionVersion = d.projectionVersion
 		}
 		if err := emit(e); err != nil {
 			emitErr = err
@@ -372,7 +382,10 @@ func (d *Dispatch) unsupportedResponseField(cur Knowledge, diags []deepseek.Fiel
 // classifyCompleted maps a completed provider stream. The two provider
 // interruption finish reasons become a deterministic call.interrupted (never a
 // completed call and never decode_error); everything else keeps the existing
-// completed projection.
+// completed projection. Already-reported usage and model identity metadata are
+// retained on both outcomes rather than discarded; cost is pending only when a
+// billable estimate could be derived, otherwise unknown. Partial reasoning is
+// never projected on an interrupted terminal.
 func (d *Dispatch) classifyCompleted(result *deepseek.StreamResult) (Event, recordedOutcome) {
 	finishReason := ""
 	usage := (*deepseek.Usage)(nil)
@@ -383,24 +396,32 @@ func (d *Dispatch) classifyCompleted(result *deepseek.StreamResult) (Event, reco
 			finishReason = resp.Choices[0].FinishReason
 		}
 	}
-	if finishReason == deepseek.FinishReasonAborted || finishReason == deepseek.FinishReasonInsufficientSystemResource {
-		cur := Knowledge{P1: knowledgeCommitted, Dispatch: knowledgeStarted, Content: knowledgeInterrupted, Cost: knowledgeUnknown}
-		return Event{Type: EventCallInterrupted, Call: d.call, FinishReason: finishReason, Knowledge: cur, Reason: finishReason},
-			recordedOutcome{knowledge: cur, availability: availabilityAvailable}
+	interrupted := finishReason == deepseek.FinishReasonAborted || finishReason == deepseek.FinishReasonInsufficientSystemResource
+	estimate := estimateUsage(usage, d.cfg)
+	content := knowledgeEnded
+	if interrupted {
+		content = knowledgeInterrupted
 	}
-	k := Knowledge{P1: knowledgeCommitted, Dispatch: knowledgeStarted, Content: knowledgeEnded, Cost: knowledgeUnknown}
-	if usage != nil {
+	k := Knowledge{P1: knowledgeCommitted, Dispatch: knowledgeStarted, Content: content, Cost: knowledgeUnknown}
+	if estimate != nil {
 		k.Cost = knowledgePending
 	}
 	ev := Event{
 		Type: EventCallCompleted, Call: d.call, FinishReason: finishReason, Usage: usage,
-		Knowledge: k, Estimate: estimateUsage(usage, d.cfg), RequestedModel: d.requestedModel,
+		Knowledge: k, Estimate: estimate, RequestedModel: d.requestedModel,
+	}
+	if interrupted {
+		ev.Type = EventCallInterrupted
+		ev.Reason = finishReason
 	}
 	if resp != nil {
 		ev.ServedModel = resp.Model
 		ev.SystemFingerprint = resp.SystemFingerprint
-		if d.thinkingEnabled && len(resp.Choices) > 0 {
-			ev.ReasoningContent = resp.Choices[0].Message.ReasoningContent
+		if !interrupted && d.thinkingEnabled && len(resp.Choices) > 0 {
+			if reasoning := resp.Choices[0].Message.ReasoningContent; reasoning != nil {
+				value := *reasoning
+				ev.ReasoningContent = &value
+			}
 		}
 	}
 	return ev, recordedOutcome{knowledge: k, availability: availabilityAvailable}

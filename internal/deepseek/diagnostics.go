@@ -100,7 +100,7 @@ func walkKnownObject(raw json.RawMessage, path string, fields map[string]fieldWa
 	sort.Strings(keys)
 	for _, key := range keys {
 		value := obj[key]
-		child := path + "." + key
+		child := diagnosticChildPath(path, key)
 		walk, known := fields[key]
 		if !known {
 			c.add(child, value)
@@ -110,6 +110,37 @@ func walkKnownObject(raw json.RawMessage, path string, fields map[string]fieldWa
 			walk(value, child, c)
 		}
 	}
+}
+
+// diagnosticChildPath renders one provider-controlled key into a diagnostic
+// path. Ordinary identifier keys use dot notation; any other key is escaped as
+// a JSON string in bracket notation so dots, brackets, control characters and
+// whitespace cannot blur path structure.
+func diagnosticChildPath(parent, key string) string {
+	if isDiagnosticIdentifier(key) {
+		return parent + "." + key
+	}
+	quoted, err := json.Marshal(key)
+	if err != nil {
+		quoted = []byte(`"?"`)
+	}
+	return parent + "[" + string(quoted) + "]"
+}
+
+func isDiagnosticIdentifier(key string) bool {
+	if key == "" {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if isLetter || (i > 0 && isDigit) {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func walkKnownArray(raw json.RawMessage, path string, elem fieldWalker, c *diagnosticCollector) {
@@ -175,7 +206,7 @@ var functionSchema = map[string]fieldWalker{
 }
 
 var responseToolCallSchema = map[string]fieldWalker{
-	"id": nil, "type": nil, "function": walkFunction,
+	"index": nil, "id": nil, "type": nil, "function": walkFunction,
 }
 
 var streamToolCallSchema = map[string]fieldWalker{

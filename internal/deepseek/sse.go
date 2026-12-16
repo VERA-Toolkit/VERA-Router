@@ -182,13 +182,14 @@ type assembler struct {
 }
 
 type choiceBuilder struct {
-	index        int
-	role         string
-	content      strings.Builder
-	reasoning    strings.Builder
-	tools        []*toolCallBuilder
-	finishReason string
-	touched      bool
+	index         int
+	role          string
+	content       strings.Builder
+	reasoning     strings.Builder
+	reasoningSeen bool
+	tools         []*toolCallBuilder
+	finishReason  string
+	touched       bool
 }
 
 type toolCallBuilder struct {
@@ -297,9 +298,12 @@ func (a *assembler) merge(ch *streamChunk) error {
 		if err := mergeField(&cb.role, cc.Delta.Role, "choice role"); err != nil {
 			return err
 		}
-		cb.reasoning.WriteString(cc.Delta.ReasoningContent)
-		if cc.Delta.ReasoningContent != "" && a.onReasoning != nil {
-			if err := a.onReasoning(cc.Delta.ReasoningContent); err != nil {
+		if cc.Delta.ReasoningContent != nil {
+			cb.reasoningSeen = true
+			cb.reasoning.WriteString(*cc.Delta.ReasoningContent)
+		}
+		if cc.Delta.ReasoningContent != nil && *cc.Delta.ReasoningContent != "" && a.onReasoning != nil {
+			if err := a.onReasoning(*cc.Delta.ReasoningContent); err != nil {
 				return err
 			}
 		}
@@ -415,7 +419,11 @@ func (a *assembler) build() *Response {
 		if !cb.touched {
 			continue
 		}
-		msg := Message{Role: cb.role, Content: cb.content.String(), ReasoningContent: cb.reasoning.String()}
+		msg := Message{Role: cb.role, Content: cb.content.String()}
+		if cb.reasoningSeen {
+			reasoning := cb.reasoning.String()
+			msg.ReasoningContent = &reasoning
+		}
 		for _, tb := range cb.tools {
 			if !tb.touched {
 				continue
@@ -455,7 +463,7 @@ type streamChunkChoice struct {
 type streamDelta struct {
 	Role             string           `json:"role,omitempty"`
 	Content          string           `json:"content,omitempty"`
-	ReasoningContent string           `json:"reasoning_content,omitempty"`
+	ReasoningContent *string          `json:"reasoning_content,omitempty"`
 	ToolCalls        []streamToolCall `json:"tool_calls,omitempty"`
 }
 

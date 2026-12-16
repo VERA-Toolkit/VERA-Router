@@ -102,16 +102,22 @@ type Event struct {
 	Message           string
 	Estimate          *Estimate
 	// ReasoningContent is the full final provider reasoning on call.completed
-	// when thinking is enabled and the provider returned non-empty reasoning.
-	// It is omitted on every other event and is never populated while thinking
-	// is disabled.
-	ReasoningContent  string
+	// when thinking is enabled. nil means the provider omitted the key; a
+	// non-nil pointer to "" preserves an explicitly reported empty reasoning
+	// string. It is omitted on every other event and is never populated while
+	// thinking is disabled.
+	ReasoningContent  *string
 	RequestedModel    string
 	ServedModel       string
 	SystemFingerprint string
 	// Diagnostics is bounded metadata (path, length, sha256) about response
 	// fields this Router does not model. It never carries raw provider values.
 	Diagnostics []deepseek.FieldDiagnostic
+	// ProjectionVersion selects the Router-to-Agent SSE wire shape. Zero and 1
+	// encode the original v1 envelope (no new fields or event types); 2 encodes
+	// the opt-in v2 envelope carrying reasoning, usage breakdown, model
+	// identity and diagnostics.
+	ProjectionVersion int
 }
 
 // Estimate is a local, clearly non-settled cost estimate derived from the
@@ -135,12 +141,12 @@ type eventJSON struct {
 	Delta             string                     `json:"delta,omitempty"`
 	ToolCall          *toolCallJSON              `json:"tool_call,omitempty"`
 	FinishReason      string                     `json:"finish_reason,omitempty"`
-	Usage             *deepseek.Usage            `json:"usage,omitempty"`
+	Usage             json.RawMessage            `json:"usage,omitempty"`
 	Knowledge         Knowledge                  `json:"knowledge"`
 	Reason            string                     `json:"reason,omitempty"`
 	Error             *admission.ErrorJSON       `json:"error,omitempty"`
 	Estimate          *estimateJSON              `json:"local_price_estimate,omitempty"`
-	ReasoningContent  string                     `json:"reasoning_content,omitempty"`
+	ReasoningContent  *string                    `json:"reasoning_content,omitempty"`
 	RequestedModel    string                     `json:"requested_model,omitempty"`
 	ServedModel       string                     `json:"served_model,omitempty"`
 	SystemFingerprint string                     `json:"system_fingerprint,omitempty"`
@@ -171,24 +177,43 @@ type estimateJSON struct {
 	Settled        bool   `json:"settled"`
 }
 
-// MarshalJSON encodes the event with the version-1 envelope. It never contains
-// the configured API key: failures carry only a bounded, single-line class
-// message.
+// MarshalJSON encodes the event with its negotiated projection envelope. A
+// zero/unset version keeps the original v1 byte shape: new v2-only fields,
+// diagnostics and usage breakdowns are never emitted into v1. Version 2 is only
+// used after the caller negotiated it via the dispatch header. It never
+// contains the configured API key: failures carry only a bounded, single-line
+// class message.
 func (e Event) MarshalJSON() ([]byte, error) {
+	version := 1
+	if e.ProjectionVersion == 2 {
+		version = 2
+	}
 	out := eventJSON{
-		Version:           1,
-		Type:              e.Type,
-		Call:              *admission.CallToJSON(e.Call),
-		Delta:             e.Delta,
-		FinishReason:      e.FinishReason,
-		Usage:             e.Usage,
-		Knowledge:         e.Knowledge,
-		Reason:            e.Reason,
-		ReasoningContent:  e.ReasoningContent,
-		RequestedModel:    e.RequestedModel,
-		ServedModel:       e.ServedModel,
-		SystemFingerprint: e.SystemFingerprint,
-		Diagnostics:       e.Diagnostics,
+		Version:      version,
+		Type:         e.Type,
+		Call:         *admission.CallToJSON(e.Call),
+		Delta:        e.Delta,
+		FinishReason: e.FinishReason,
+		Knowledge:    e.Knowledge,
+		Reason:       e.Reason,
+	}
+	usage := e.Usage
+	if version == 1 {
+		usage = legacyUsage(e.Usage)
+	}
+	if usage != nil {
+		raw, err := json.Marshal(usage)
+		if err != nil {
+			return nil, err
+		}
+		out.Usage = raw
+	}
+	if version == 2 {
+		out.ReasoningContent = e.ReasoningContent
+		out.RequestedModel = e.RequestedModel
+		out.ServedModel = e.ServedModel
+		out.SystemFingerprint = e.SystemFingerprint
+		out.Diagnostics = e.Diagnostics
 	}
 	if e.Code != "" || e.Message != "" {
 		out.Error = &admission.ErrorJSON{Code: e.Code, Message: e.Message}
@@ -217,15 +242,36 @@ func (e Event) MarshalJSON() ([]byte, error) {
 	return json.Marshal(out)
 }
 
-// estimateUsage derives a fixed-price local estimate from provider usage. It
-// returns nil when no usage was reported or the counts are not credible; the
-// caller then reports cost as unknown instead of inventing an amount.
-func estimateUsage(usage *deepseek.Usage, cfg Config) *Estimate {
+// legacyUsage reduces usage to the original v1 projection fields (the three
+// totals plus prompt cached tokens). v1 callers never receive the new usage
+// breakdown or cache hit/miss fields, keeping the old strict decoder valid.
+func legacyUsage(usage *deepseek.Usage) *deepseek.Usage {
 	if usage == nil {
 		return nil
 	}
-	in := int64(usage.PromptTokens)
-	out := int64(usage.CompletionTokens)
+	out := &deepseek.Usage{
+		PromptTokens:     usage.PromptTokens,
+		CompletionTokens: usage.CompletionTokens,
+		TotalTokens:      usage.TotalTokens,
+	}
+	if usage.PromptTokensDetails != nil {
+		details := *usage.PromptTokensDetails
+		out.PromptTokensDetails = &details
+	}
+	return out
+}
+
+// estimateUsage derives a fixed-price local estimate from provider usage. It
+// returns nil when no usage was reported or either billable count
+// (prompt_tokens, completion_tokens) is absent or not credible; the caller then
+// reports cost as unknown instead of inventing zero tokens or a zero estimate.
+// An explicit reported zero count is usable and yields a zero estimate.
+func estimateUsage(usage *deepseek.Usage, cfg Config) *Estimate {
+	if usage == nil || usage.PromptTokens == nil || usage.CompletionTokens == nil {
+		return nil
+	}
+	in := *usage.PromptTokens
+	out := *usage.CompletionTokens
 	if in < 0 || out < 0 || in > maxEstimateTokens || out > maxEstimateTokens {
 		return nil
 	}

@@ -109,7 +109,7 @@ func TestHTTPSenderSendsOriginalBytesVerbatim(t *testing.T) {
 	if len(deltas) != 2 || deltas[0] != "Hel" || deltas[1] != "lo" {
 		t.Fatalf("deltas = %v; want [Hel lo]", deltas)
 	}
-	if result.Response == nil || result.Response.Usage == nil || result.Response.Usage.TotalTokens != 15 {
+	if result.Response == nil || result.Response.Usage == nil || result.Response.Usage.TotalTokens == nil || *result.Response.Usage.TotalTokens != 15 {
 		t.Fatalf("usage = %+v; want the provider usage", result.Response)
 	}
 }

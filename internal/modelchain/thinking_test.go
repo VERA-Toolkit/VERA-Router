@@ -18,7 +18,9 @@ import (
 	"github.com/VERA-Toolkit/VERA-Router/internal/deepseek"
 )
 
-func intPtr(v int) *int { return &v }
+func intPtr(v int64) *int64 { return &v }
+
+func strPtr(s string) *string { return &s }
 
 func enabledConfig() Config {
 	cfg := testConfig()
@@ -67,9 +69,9 @@ func rawChatRequest(thinking, effort, extra string) []byte {
 
 func fullUsage() *deepseek.Usage {
 	return &deepseek.Usage{
-		PromptTokens:            10,
-		CompletionTokens:        5,
-		TotalTokens:             15,
+		PromptTokens:            intPtr(10),
+		CompletionTokens:        intPtr(5),
+		TotalTokens:             intPtr(15),
 		PromptTokensDetails:     &deepseek.PromptTokensDetails{CachedTokens: intPtr(4)},
 		CompletionTokensDetails: &deepseek.CompletionTokensDetails{ReasoningTokens: intPtr(3)},
 		PromptCacheHitTokens:    intPtr(4),
@@ -88,11 +90,11 @@ func TestEnabledThinkingDispatchProjectsReasoningSeparately(t *testing.T) {
 		_ = onDelta("look.")
 		resp := completedResponse("Let me look.", fullUsage())
 		resp.SystemFingerprint = "fp_test"
-		resp.Choices[0].Message.ReasoningContent = "First I think. Second I plan."
+		resp.Choices[0].Message.ReasoningContent = strPtr("First I think. Second I plan.")
 		return &deepseek.StreamResult{Status: deepseek.StreamCompleted, Response: resp}
 	}
 
-	d, err := svc.Begin(context.Background(), req)
+	d, err := svc.Begin(WithProjectionVersion(context.Background(), ProjectionVersionV2), req)
 	if err != nil {
 		t.Fatalf("Begin: %v", err)
 	}
@@ -125,8 +127,8 @@ func TestEnabledThinkingDispatchProjectsReasoningSeparately(t *testing.T) {
 	if terminal.Type != EventCallCompleted || terminal.FinishReason != deepseek.FinishReasonStop {
 		t.Fatalf("terminal = (%q,%q); want completed/stop", terminal.Type, terminal.FinishReason)
 	}
-	if terminal.ReasoningContent != "First I think. Second I plan." {
-		t.Fatalf("final reasoning_content = %q", terminal.ReasoningContent)
+	if terminal.ReasoningContent == nil || *terminal.ReasoningContent != "First I think. Second I plan." {
+		t.Fatalf("final reasoning_content = %v", terminal.ReasoningContent)
 	}
 	if terminal.RequestedModel != "deepseek-flash" || terminal.ServedModel != "deepseek-flash" ||
 		terminal.SystemFingerprint != "fp_test" {
@@ -137,7 +139,9 @@ func TestEnabledThinkingDispatchProjectsReasoningSeparately(t *testing.T) {
 	if usage == nil {
 		t.Fatal("completed event lost usage")
 	}
-	if usage.PromptTokens != 10 || usage.CompletionTokens != 5 || usage.TotalTokens != 15 {
+	if usage.PromptTokens == nil || *usage.PromptTokens != 10 ||
+		usage.CompletionTokens == nil || *usage.CompletionTokens != 5 ||
+		usage.TotalTokens == nil || *usage.TotalTokens != 15 {
 		t.Fatalf("usage totals = %+v; reasoning_tokens must not be added", usage)
 	}
 	if usage.CompletionTokensDetails == nil || usage.CompletionTokensDetails.ReasoningTokens == nil ||
@@ -190,8 +194,8 @@ func TestDisabledThinkingDiscardsInjectedReasoning(t *testing.T) {
 	sender.action = func(_ context.Context, _ []byte, onDelta deepseek.DeltaFunc, onReasoning deepseek.ReasoningDeltaFunc, _ deepseek.ToolCallFunc) *deepseek.StreamResult {
 		_ = onReasoning("injected-thought") // must be discarded while disabled
 		_ = onDelta("ok")
-		resp := completedResponse("ok", &deepseek.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15})
-		resp.Choices[0].Message.ReasoningContent = "injected-thought"
+		resp := completedResponse("ok", &deepseek.Usage{PromptTokens: intPtr(10), CompletionTokens: intPtr(5), TotalTokens: intPtr(15)})
+		resp.Choices[0].Message.ReasoningContent = strPtr("injected-thought")
 		return &deepseek.StreamResult{Status: deepseek.StreamCompleted, Response: resp}
 	}
 	d, err := svc.Begin(context.Background(), req)
@@ -204,7 +208,7 @@ func TestDisabledThinkingDiscardsInjectedReasoning(t *testing.T) {
 		t.Fatalf("event types = %v; want %v", got, wantTypes)
 	}
 	terminal := lastEvent(t, events)
-	if terminal.Type != EventCallCompleted || terminal.ReasoningContent != "" {
+	if terminal.Type != EventCallCompleted || terminal.ReasoningContent != nil {
 		t.Fatalf("terminal = %+v; disabled must not carry reasoning", terminal)
 	}
 	wire := marshalEvents(t, events)
@@ -271,14 +275,14 @@ func TestEnabledThinkingOverHTTPSSEProjectsReasoning(t *testing.T) {
 		r.Tools = []deepseek.Tool{{Type: deepseek.ToolTypeFunction, Function: deepseek.FunctionDef{Name: "read_file"}}}
 		r.Messages = []deepseek.Message{
 			{Role: deepseek.RoleUser, Content: "hello"},
-			{Role: deepseek.RoleAssistant, Content: "", ReasoningContent: "prior thought",
+			{Role: deepseek.RoleAssistant, Content: "", ReasoningContent: strPtr("prior thought"),
 				ToolCalls: []deepseek.ToolCall{{ID: "call_1", Type: deepseek.ToolTypeFunction, Function: deepseek.FunctionCall{Name: "read_file", Arguments: "{}"}}}},
 			{Role: deepseek.RoleTool, Content: "{}", ToolCallID: "call_1"},
 		}
 	})
 	req := testStartRequest(t, testCall(t), reqBytes)
 	store.put(req)
-	d, err := svc.Begin(context.Background(), req)
+	d, err := svc.Begin(WithProjectionVersion(context.Background(), ProjectionVersionV2), req)
 	if err != nil {
 		t.Fatalf("Begin: %v", err)
 	}
@@ -299,8 +303,8 @@ func TestEnabledThinkingOverHTTPSSEProjectsReasoning(t *testing.T) {
 		t.Fatalf("content deltas = %q", contentDeltas)
 	}
 	terminal := lastEvent(t, events)
-	if terminal.Type != EventCallCompleted || terminal.ReasoningContent != "r1 r2" {
-		t.Fatalf("terminal = (%q, reasoning %q); want completed with accumulated reasoning", terminal.Type, terminal.ReasoningContent)
+	if terminal.Type != EventCallCompleted || terminal.ReasoningContent == nil || *terminal.ReasoningContent != "r1 r2" {
+		t.Fatalf("terminal = (%q, reasoning %v); want completed with accumulated reasoning", terminal.Type, terminal.ReasoningContent)
 	}
 	if terminal.ServedModel != "deepseek-flash" || terminal.SystemFingerprint != "fp_sse" {
 		t.Fatalf("model metadata = %q/%q", terminal.ServedModel, terminal.SystemFingerprint)
@@ -335,7 +339,7 @@ func TestDisabledThinkingOverHTTPSSEDiscardsInjectedReasoning(t *testing.T) {
 	}
 	events := collect(t, d)
 	terminal := lastEvent(t, events)
-	if terminal.Type != EventCallCompleted || terminal.ReasoningContent != "" {
+	if terminal.Type != EventCallCompleted || terminal.ReasoningContent != nil {
 		t.Fatalf("terminal = %+v; disabled must complete without reasoning", terminal)
 	}
 	for _, ev := range events {
@@ -398,7 +402,7 @@ func TestAllowedThinkingAcceptsAllLegalEffortsAndDisabledAuxiliary(t *testing.T)
 			svc, store, sender := newServiceHarness(t, cfg, nil)
 			req := testStartRequest(t, testCall(t), enabledRequestBytes(t, "deepseek-flash", effort, nil))
 			store.put(req)
-			d, err := svc.Begin(context.Background(), req)
+			d, err := svc.Begin(WithProjectionVersion(context.Background(), ProjectionVersionV2), req)
 			if err != nil {
 				t.Fatalf("Begin = %v; want acceptance for legal effort %q", err, effort)
 			}
@@ -566,7 +570,7 @@ func TestUnknownResponseFieldEndsAsBoundedDiagnosticFailure(t *testing.T) {
 	svc, store, _ := newHTTPServiceHarness(t, testConfig(), sseHandler(body))
 	req := testStartRequest(t, testCall(t), validRequestBytes(t))
 	store.put(req)
-	d, err := svc.Begin(context.Background(), req)
+	d, err := svc.Begin(WithProjectionVersion(context.Background(), ProjectionVersionV2), req)
 	if err != nil {
 		t.Fatalf("Begin: %v", err)
 	}
@@ -677,7 +681,7 @@ func TestModelIdentityRequestedAndServedAreRecordedTruthfully(t *testing.T) {
 		resp.SystemFingerprint = "fp_served"
 		return &deepseek.StreamResult{Status: deepseek.StreamCompleted, Response: resp}
 	}
-	d, err := svc.Begin(context.Background(), req)
+	d, err := svc.Begin(WithProjectionVersion(context.Background(), ProjectionVersionV2), req)
 	if err != nil {
 		t.Fatalf("Begin: %v", err)
 	}

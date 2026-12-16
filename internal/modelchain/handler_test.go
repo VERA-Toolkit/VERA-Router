@@ -141,7 +141,7 @@ func TestDispatchStreamsSSEAndCompletedEvent(t *testing.T) {
 		_ = onDelta("lo")
 		return &deepseek.StreamResult{
 			Status:   deepseek.StreamCompleted,
-			Response: completedResponse("Hello", &deepseek.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15}),
+			Response: completedResponse("Hello", &deepseek.Usage{PromptTokens: intPtr(10), CompletionTokens: intPtr(5), TotalTokens: intPtr(15)}),
 		}
 	}
 	srv := newModelChainServer(t, svc)

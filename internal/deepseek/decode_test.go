@@ -51,7 +51,7 @@ func TestDecodeResponseToolCalls(t *testing.T) {
 	if tc.ID != "call_1" || tc.Function.Name != "read_file" || tc.Function.Arguments != `{"path":"a.txt"}` {
 		t.Fatalf("tool call = %+v", tc)
 	}
-	if resp.Usage == nil || resp.Usage.TotalTokens != 15 {
+	if resp.Usage == nil || resp.Usage.TotalTokens == nil || *resp.Usage.TotalTokens != 15 {
 		t.Fatalf("usage = %+v", resp.Usage)
 	}
 }

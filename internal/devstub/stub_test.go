@@ -15,6 +15,7 @@ func validRequest(prompt string) *deepseek.Request {
 	return &deepseek.Request{
 		Model:    "test-model",
 		Messages: []deepseek.Message{{Role: deepseek.RoleUser, Content: prompt}},
+		Thinking: deepseek.ThinkingDisabled(),
 	}
 }
 
@@ -91,5 +92,12 @@ func TestChatRejectsInvalidRequest(t *testing.T) {
 	}
 	if _, err := Chat(&deepseek.Request{}); !errors.Is(err, deepseek.ErrInvalidRequest) {
 		t.Fatalf("Chat(empty) = %v; want deepseek.ErrInvalidRequest", err)
+	}
+	noThinking := &deepseek.Request{
+		Model:    "test-model",
+		Messages: []deepseek.Message{{Role: deepseek.RoleUser, Content: "hello"}},
+	}
+	if _, err := Chat(noThinking); !errors.Is(err, deepseek.ErrInvalidRequest) {
+		t.Fatalf("Chat(no thinking) = %v; want deepseek.ErrInvalidRequest", err)
 	}
 }

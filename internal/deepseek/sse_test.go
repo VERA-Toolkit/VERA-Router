@@ -36,8 +36,8 @@ const fullResponse = `{
       "role": "assistant",
       "content": "Let me look.",
       "tool_calls": [
-        {"id":"call_a","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}},
-        {"id":"call_b","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"b.txt\"}"}}
+        {"index":0,"id":"call_a","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}},
+        {"index":1,"id":"call_b","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"b.txt\"}"}}
       ]
     },
     "finish_reason": "tool_calls"
@@ -68,6 +68,11 @@ func TestDecodeStreamEqualsNonStream(t *testing.T) {
 	}
 	if !reflect.DeepEqual(res.Response, want) {
 		t.Fatalf("assembled != non-stream\n got: %+v\nwant: %+v", res.Response, want)
+	}
+	calls := res.Response.Choices[0].Message.ToolCalls
+	if len(calls) != 2 || calls[0].Index == nil || *calls[0].Index != 0 ||
+		calls[1].Index == nil || *calls[1].Index != 1 {
+		t.Fatalf("tool call indexes = %+v; want 0 and 1 (two-call stream/non-stream parity)", calls)
 	}
 }
 

@@ -21,7 +21,7 @@ go run ./cmd/vera-router-dev --dev-unauthenticated
 # 用合成 Chat stub 验证编解码与开发接线（不是供方调用）
 curl -sS -X POST http://127.0.0.1:8080/dev/synthetic/chat \
   -H 'Content-Type: application/json' \
-  -d '{"model":"stub-synthetic","messages":[{"role":"user","content":"hi"}]}'
+  -d '{"model":"stub-synthetic","messages":[{"role":"user","content":"hi"}],"thinking":{"type":"disabled"}}'
 ```
 
 PostgreSQL 模式：
@@ -39,9 +39,24 @@ VERA_ROUTER_PG_DSN='postgres://user@127.0.0.1:PORT/vera_router?sslmode=disable' 
 |---|---|
 | 受管调用 v1 | `start`（P1 准入，durable 一次）与 `lookup`（按调用身份查原） |
 | 模型供方协议 | Chat Completions 编解码（`internal/deepseek`），不新增第二协议 |
+| thinking / effort | 显式 `thinking.type`（默认 disabled）与 `reasoning_effort`（仅 enabled 时接受 low/high/max）；内部 `reasoning.delta` 投影与 usage 细分；不声明供方 server tools |
 | 开发模型链 | 固定本机配置下直连供方的最小链（`internal/modelchain`），配置不全时 dispatch 前拒绝 |
 | 开发 stub | `POST /dev/synthetic/chat` 返回明确标注的合成响应，证明 codec/wiring 能对上 |
 | 持久化 | PostgreSQL（pgx v5）为主；无 DSN 时 SQLite bootstrap |
+
+## Thinking and effort
+
+- 请求必须由受信调用方显式携带 `thinking.type`（缺失在 codec 与准入两侧都拒绝，不依赖供方默认）；`disabled` 不带 `reasoning_effort`，并拒绝任何 assistant `reasoning_content` 原始键存在（包括显式空串）；`enabled` 必须带 `low`/`high`/`max` 之一。其他值（含 `none`、`medium`、`ultra`、`minimal`、`xhigh` 及未知别名）在本地拒绝，不依赖供方宽容。`deepseek_web_search` / `deepseek_read_url` 等服务端工具类型在本地拒绝，不声明自动联网。请求白名单只扩展 `reasoning_effort` 与 assistant `reasoning_content`；响应侧非流式 `tool_calls[].index` 仅用于响应解码与流/非流一致投影，请求历史携带 `index` 会在 `Request.Validate` 本地拒绝。
+- `VERA_ROUTER_DEEPSEEK_THINKING` 为受信能力闸：缺省或 `disabled` 只接受显式 disabled 请求；`enabled` 允许带合法 effort 的 enabled 请求，同时仍接受显式 disabled 的辅助调用（如 title/summary）。具体 effort 由受信调用方在请求字节中携带，Router 只校验不改写。
+- **显式投影版本协商**：dispatch 请求头 `X-VERA-Projection-Version` 缺省或 `1` 得到原 v1 事件形状（字节/事件类型不变，旧 Agent 严格解码器仍可消费 disabled 默认路径）；只有带 `2` 的调用才得到 `version:2` 的新信封。未知版本以 HTTP 422 `unsupported_contract` 本地拒绝（零上游发送）。enabled 思考请求必须使用 v2，否则本地拒绝，避免丢失 reasoning。
+- v2 内部投影（仅 Router→Agent，不新增公开 Client 事件）：
+  - enabled 时新增 `reasoning.delta`（`delta` 为原始推理片段）并在 `call.completed` 携带最终 `reasoning_content` 指针：`nil` 表示供方未返回该键，非 nil 指向 `""` 表示供方显式返回空串（存在位不再丢失）；Agent 对应 `reasoning_state`/`ReasoningPresent` 语义。disabled 下即使供方返回 reasoning 也不投影、不落日志。
+  - enabled 且未完成时也保留已观测事实：`finish_reason=aborted` / `insufficient_system_resource` 投影为 `call.interrupted`（`reason` 与 `finish_reason` 为原值，不是 completed/decode_error）；若供方已上报 usage/model 身份，v2 的 interrupted 事件携带 `usage`、`local_price_estimate`、`requested_model`、`served_model`、`system_fingerprint`，可计算估算时 `knowledge.cost=pending`，否则 `unknown`；不投影部分 reasoning_content。未知其他 finish_reason 仍为 `decode_error`；HTTP 400 仍为 `provider_error`。
+  - usage 的所有计数均为 `*int64` 且 `omitempty`：缺失=unknown（绝不写 0），显式 0 保留；`completion_tokens_details.reasoning_tokens`、`prompt_cache_hit_tokens`、`prompt_cache_miss_tokens`、`prompt_tokens_details.cached_tokens` 保留存在位。`usage:{}` 或 prompt/completion 缺失时不生成估算（`local_price_estimate` 省略，`cost=unknown`）；`reasoning_tokens` 只是 completion breakdown，不重复相加。
+  - `call.completed` 携带 `requested_model`、`served_model`、`system_fingerprint`（供方提供时）。
+- **未知字段的 fail-closed 取舍（C2）**：已明确建模的字段（含非流式 `tool_calls[].index`）正常解码；任何非 null 的未建模响应/SSE 字段不会被静默丢弃或当成功——Router 以 `call.failed` + `error.code=unsupported_response_field` 结束调用（v1 仅保留原字段形状的 code/message，不带新字段；v2 另带 `diagnostics`）。`diagnostics` 是有界元数据数组 `[{path,length,sha256}]`（最多 16 条、path ≤256 字节；非标识符键名按 JSON 字符串转义为 `$["key"]`，绝不包含原文或原文摘要以外的内容，也不进日志）。`annotations` / `server_tool_calls` / `usage.server_tool_use` 等服务端工具响应字段同属未建模字段，因此 fail-closed 且从不执行；未知 null 字段（如真实供方的 `logprobs:null`）不携带语义，忽略。代价是供方新增任何非空字段都需要显式建模后才能恢复成功；这是为不静默丢语义而有意选择的 fail-closed。
+- **版本/兼容与升级**：旧 Agent（v1 严格解码器）继续走无头/`1` 的 v1 默认 disabled 路径；新 Agent 必须发送 `X-VERA-Projection-Version: 2` 并接受 `version:2` 信封及上述新增字段/事件，旧 Agent 不应直接消费 v2。Router 与 Agent 的新协议 pin 应在**同一批**升级并一起验证（先部署支持 v2 的 Router 不会改变旧 Agent 默认路径；新 Agent 依赖同批 Router 提供 v2；不允许只升一侧却宣称新能力生效）。
+- **分层闸门**：Router 校验显式 thinking/effort 合法面、disabled 下拒绝任何 reasoning_content 键存在（含空串）并保留响应存在位；enabled+tools 历史中缺失/空串/非本 run 供方来源 reasoning 的完整性/来源闸门最终在 Agent 本地（Agent 映射为 `reasoning_state` present/absent/disabled/legacy 后持久化并校验），Router 不替代该来源校验。
 
 ## Limits and non-goals
 

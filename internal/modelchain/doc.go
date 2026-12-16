@@ -15,5 +15,10 @@
 // The fixed local configuration is read from environment variables only. A
 // missing credential, model or fixed local price rejects the affected action
 // before any provider request is sent; a configured value never appears in an
-// error, a response or a log line.
+// error, a response or a log line. Thinking is explicitly disabled by default:
+// VERA_ROUTER_DEEPSEEK_THINKING=disabled (or absent) refuses enabled requests;
+// =enabled admits them with a locally validated low/high/max reasoning_effort
+// carried by the trusted caller's request bytes (disabled auxiliary requests
+// remain legal). Reasoning is projected only for an enabled dispatch and is
+// never logged or persisted here.
 package modelchain

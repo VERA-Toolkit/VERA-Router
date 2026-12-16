@@ -30,15 +30,24 @@ const (
 const ToolTypeFunction = "function"
 
 // Finish reasons in the standard OpenAI Chat Completions set. This list is
-// taken from the OpenAI-compatible shape only and has not been re-checked
-// against the provider's current documentation; treat it as the known set,
-// not a complete enumeration. Anything outside it is rejected as unsupported,
-// never reported as success.
+// taken from the OpenAI-compatible shape plus the two provider values this
+// codec knows how to project as an explicit interruption. Anything outside it
+// is rejected as unsupported, never reported as success.
 const (
-	FinishReasonStop          = "stop"
-	FinishReasonLength        = "length"
-	FinishReasonToolCalls     = "tool_calls"
-	FinishReasonContentFilter = "content_filter"
+	FinishReasonStop                       = "stop"
+	FinishReasonLength                     = "length"
+	FinishReasonToolCalls                  = "tool_calls"
+	FinishReasonContentFilter              = "content_filter"
+	FinishReasonInsufficientSystemResource = "insufficient_system_resource"
+	FinishReasonAborted                    = "aborted"
+)
+
+// Reasoning effort values accepted by this Router. The provider accepts a
+// wider set; legality is enforced locally and never delegated to the provider.
+const (
+	ReasoningEffortLow  = "low"
+	ReasoningEffortHigh = "high"
+	ReasoningEffortMax  = "max"
 )
 
 // Object values identifying the two response shapes.
@@ -50,20 +59,26 @@ const (
 // Request is a whitelisted Chat Completions request: only fields declared here
 // are ever encoded.
 type Request struct {
-	Model         string         `json:"model"`
-	Messages      []Message      `json:"messages"`
-	Tools         []Tool         `json:"tools,omitempty"`
-	Stream        bool           `json:"stream,omitempty"`
-	StreamOptions *StreamOptions `json:"stream_options,omitempty"`
-	Thinking      *Thinking      `json:"thinking,omitempty"`
+	Model           string         `json:"model"`
+	Messages        []Message      `json:"messages"`
+	Tools           []Tool         `json:"tools,omitempty"`
+	Stream          bool           `json:"stream,omitempty"`
+	StreamOptions   *StreamOptions `json:"stream_options,omitempty"`
+	Thinking        *Thinking      `json:"thinking,omitempty"`
+	ReasoningEffort string         `json:"reasoning_effort,omitempty"`
 }
 
 // Message is one conversation turn.
 type Message struct {
-	Role       string     `json:"role"`
-	Content    string     `json:"content"`
-	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
-	ToolCallID string     `json:"tool_call_id,omitempty"`
+	Role    string `json:"role"`
+	Content string `json:"content"`
+	// ReasoningContent is the provider's first-class assistant reasoning field,
+	// separate from Content and ToolCalls. The pointer preserves field
+	// presence: nil means the key was absent (never fabricated), while a
+	// non-nil pointer to "" is an explicitly reported empty reasoning string.
+	ReasoningContent *string    `json:"reasoning_content,omitempty"`
+	ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
+	ToolCallID       string     `json:"tool_call_id,omitempty"`
 }
 
 // Tool declares a function tool available to the model.
@@ -82,8 +97,13 @@ type FunctionDef struct {
 
 // ToolCall is a complete tool invocation proposed by the model.
 type ToolCall struct {
-	ID       string       `json:"id"`
-	Type     string       `json:"type"`
+	ID   string `json:"id"`
+	Type string `json:"type"`
+	// Index is the provider's non-stream response tool-call ordering field.
+	// It is response-only: Request.Validate rejects it on request history, so
+	// the request whitelist still extends only with reasoning_effort and
+	// assistant reasoning_content.
+	Index    *int         `json:"index,omitempty"`
 	Function FunctionCall `json:"function"`
 }
 
@@ -106,12 +126,17 @@ type StreamOptions struct {
 
 // Response is a non-streaming Chat Completions response.
 type Response struct {
-	ID      string   `json:"id"`
-	Object  string   `json:"object"`
-	Created int64    `json:"created"`
-	Model   string   `json:"model"`
-	Choices []Choice `json:"choices"`
-	Usage   *Usage   `json:"usage,omitempty"`
+	ID                string   `json:"id"`
+	Object            string   `json:"object"`
+	Created           int64    `json:"created"`
+	Model             string   `json:"model"`
+	SystemFingerprint string   `json:"system_fingerprint,omitempty"`
+	Choices           []Choice `json:"choices"`
+	Usage             *Usage   `json:"usage,omitempty"`
+	// Diagnostics reports bounded metadata about non-null response fields this
+	// codec does not model. It never holds raw provider content and is not part
+	// of the encoded response.
+	Diagnostics []FieldDiagnostic `json:"-"`
 }
 
 // Choice is one completion candidate.
@@ -121,18 +146,30 @@ type Choice struct {
 	FinishReason string  `json:"finish_reason"`
 }
 
-// Usage reports token counts. A nil pointer means usage was not provided.
-// Prompt cache hit/miss usage fields are not yet modeled by this package.
+// Usage reports token counts. Every count is optional: a nil pointer (omitted
+// on the wire) means the provider did not report that value (unknown, never
+// zero), while a non-nil pointer to zero is an explicit reported zero. A
+// reported usage:{} object therefore carries three nil totals, not zeros.
+// reasoning_tokens is a completion breakdown and is never added to
+// CompletionTokens or TotalTokens.
 type Usage struct {
-	PromptTokens        int                  `json:"prompt_tokens"`
-	CompletionTokens    int                  `json:"completion_tokens"`
-	TotalTokens         int                  `json:"total_tokens"`
-	PromptTokensDetails *PromptTokensDetails `json:"prompt_tokens_details,omitempty"`
+	PromptTokens            *int64                   `json:"prompt_tokens,omitempty"`
+	CompletionTokens        *int64                   `json:"completion_tokens,omitempty"`
+	TotalTokens             *int64                   `json:"total_tokens,omitempty"`
+	PromptTokensDetails     *PromptTokensDetails     `json:"prompt_tokens_details,omitempty"`
+	CompletionTokensDetails *CompletionTokensDetails `json:"completion_tokens_details,omitempty"`
+	PromptCacheHitTokens    *int64                   `json:"prompt_cache_hit_tokens,omitempty"`
+	PromptCacheMissTokens   *int64                   `json:"prompt_cache_miss_tokens,omitempty"`
 }
 
 // PromptTokensDetails reports the provider-documented prompt cache detail.
 type PromptTokensDetails struct {
-	CachedTokens int `json:"cached_tokens"`
+	CachedTokens *int64 `json:"cached_tokens,omitempty"`
+}
+
+// CompletionTokensDetails reports the provider's completion token breakdown.
+type CompletionTokensDetails struct {
+	ReasoningTokens *int64 `json:"reasoning_tokens,omitempty"`
 }
 
 // ErrorObject is the provider error envelope body.
@@ -158,16 +195,50 @@ func (r *Request) Validate() error {
 		if err := r.Messages[i].Validate(); err != nil {
 			return fmt.Errorf("messages[%d]: %w", i, err)
 		}
+		for j := range r.Messages[i].ToolCalls {
+			if r.Messages[i].ToolCalls[j].Index != nil {
+				return fmt.Errorf("%w: messages[%d].tool_calls[%d]: index is a response-only field", ErrInvalidRequest, i, j)
+			}
+		}
 	}
 	for i := range r.Tools {
 		if err := r.Tools[i].Validate(); err != nil {
 			return fmt.Errorf("tools[%d]: %w", i, err)
 		}
 	}
-	if r.Thinking != nil {
-		if err := r.Thinking.Validate(); err != nil {
-			return fmt.Errorf("thinking: %w", err)
+	if err := r.validateThinking(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// validateThinking enforces the locally narrowed thinking/effort contract:
+// enabled requires one explicit low/high/max effort; disabled never carries
+// effort; effort without a thinking switch is refused. The provider accepts
+// more values than this; legality is never delegated to the provider.
+func (r *Request) validateThinking() error {
+	if r.Thinking == nil {
+		return fmt.Errorf("%w: thinking switch is required", ErrInvalidRequest)
+	}
+	if err := r.Thinking.Validate(); err != nil {
+		return fmt.Errorf("thinking: %w", err)
+	}
+	if r.Thinking.Type == ThinkingTypeDisabled {
+		if r.ReasoningEffort != "" {
+			return fmt.Errorf("%w: reasoning_effort must not be sent when thinking is disabled", ErrInvalidRequest)
 		}
+		for i := range r.Messages {
+			if r.Messages[i].ReasoningContent != nil {
+				return fmt.Errorf("%w: messages[%d]: reasoning_content must not be sent when thinking is disabled", ErrInvalidRequest, i)
+			}
+		}
+		return nil
+	}
+	if r.ReasoningEffort == "" {
+		return fmt.Errorf("%w: thinking enabled requires reasoning_effort", ErrInvalidRequest)
+	}
+	if !validReasoningEffort(r.ReasoningEffort) {
+		return fmt.Errorf("%w: reasoning_effort %q", ErrUnsupported, r.ReasoningEffort)
 	}
 	return nil
 }
@@ -180,6 +251,9 @@ func (m *Message) Validate() error {
 	if m.Role == RoleTool && m.ToolCallID == "" {
 		return fmt.Errorf("%w: tool message missing tool_call_id", ErrInvalidRequest)
 	}
+	if m.ReasoningContent != nil && m.Role != RoleAssistant {
+		return fmt.Errorf("%w: reasoning_content is only valid on assistant messages", ErrInvalidRequest)
+	}
 	for i := range m.ToolCalls {
 		if err := m.ToolCalls[i].Validate(); err != nil {
 			return fmt.Errorf("tool_calls[%d]: %w", i, err)
@@ -191,7 +265,7 @@ func (m *Message) Validate() error {
 // Validate checks a function tool declaration.
 func (t *Tool) Validate() error {
 	if t.Type != ToolTypeFunction {
-		return fmt.Errorf("%w: tool type %q", ErrUnsupported, t.Type)
+		return fmt.Errorf("%w: tool type %q is not a host function tool", ErrUnsupported, t.Type)
 	}
 	if t.Function.Name == "" {
 		return fmt.Errorf("%w: tool function name empty", ErrInvalidRequest)
@@ -256,7 +330,12 @@ func (c *Choice) Validate() error {
 }
 
 func validFinishReason(s string) bool {
-	return oneOf(s, FinishReasonStop, FinishReasonLength, FinishReasonToolCalls, FinishReasonContentFilter)
+	return oneOf(s, FinishReasonStop, FinishReasonLength, FinishReasonToolCalls, FinishReasonContentFilter,
+		FinishReasonInsufficientSystemResource, FinishReasonAborted)
+}
+
+func validReasoningEffort(s string) bool {
+	return oneOf(s, ReasoningEffortLow, ReasoningEffortHigh, ReasoningEffortMax)
 }
 
 func oneOf(s string, allowed ...string) bool {

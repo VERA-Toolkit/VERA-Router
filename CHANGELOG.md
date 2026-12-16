@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+- Support explicit thinking/effort in the Chat Completions codec: `thinking.type`
+  is required (`enabled`/`disabled`), `reasoning_effort` accepts only
+  `low`/`high`/`max` and is required for `enabled` and forbidden for `disabled`
+  (all invalid aliases/missing values are rejected locally). Assistant history
+  carries sibling `reasoning_content` with presence preserved (empty string vs
+  absent); disabled requests reject any `reasoning_content` key presence.
+  Provider server tool types (`deepseek_web_search`, `deepseek_read_url`) are
+  rejected before any upstream send.
+- Decode `reasoning_content` from non-stream and SSE responses independently of
+  content/tool calls; SSE reasoning fragments accumulate to the same value as a
+  non-stream response. Add finish reasons `aborted` and
+  `insufficient_system_resource`; decode usage totals and breakdown as
+  presence-bearing `*int64` fields (`reasoning_tokens`, cache hit/miss, cached)
+  so missing is unknown and explicit zero is preserved; `reasoning_tokens` is a
+  completion breakdown and is never added again. Decode `system_fingerprint`
+  and non-stream `tool_calls[].index`; unknown non-null response/SSE fields
+  produce bounded metadata-only diagnostics (escaped path, length, sha256; no
+  raw values). SSE tool calls retain their provider index so streamed and
+  non-streamed multi-call responses compare equal; request history rejects the
+  response-only `tool_calls[].index` field.
+- The managed model chain adds the trusted `VERA_ROUTER_DEEPSEEK_THINKING`
+  capability gate (default disabled; `enabled` permits legal enabled requests
+  and still admits disabled auxiliary calls) and version-negotiated projection
+  via the `X-VERA-Projection-Version` header. Absent/`1` keeps the original v1
+  wire byte-for-byte for existing strict decoders; `2` emits the v2 envelope
+  with `reasoning.delta`, final `reasoning_content` presence,
+  `requested_model`/`served_model`/`system_fingerprint`, presence-bearing usage,
+  interrupted-provider-finish observed usage/model/estimate facts, and bounded
+  unknown-field diagnostics. Unknown non-null fields fail closed with
+  `unsupported_response_field`; `aborted`/`insufficient_system_resource` map to
+  `call.interrupted`; missing prompt/completion counts produce no estimate and
+  keep cost unknown. Disabled thinking never projects upstream reasoning.
+  Router and Agent pins must be upgraded together for the v2 wire. Add tests
+  for explicit thinking/effort rejection, disabled reasoning injection, empty
+  vs absent reasoning presence, usage empty/missing/zero cases, interrupted
+  facts, server-tool response fixtures and old v1 decoder compatibility.
+  Interrupted calls with missing or partial usage keep cost unknown and emit
+  only the presence-bearing fields actually reported.
 - Project provider tool-call fragments as `tool_call.delta` events in the
   managed dispatch stream. A fragment is emitted verbatim (index,
   `tool_call_id`, name, argument fragment) and is never assembled, parsed or

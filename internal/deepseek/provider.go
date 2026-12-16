@@ -22,9 +22,9 @@ const (
 	defaultModel = "deepseek-flash"
 )
 
-// Explicit thinking switch values. The switch is a legal option, not a global
-// restriction: the current adaptation scope explicitly sends disabled rather
-// than relying on the provider default.
+// Explicit thinking switch values. Thinking is disabled unless a trusted host
+// explicitly configures and sends enabled; the provider default is never
+// relied on.
 const (
 	ThinkingTypeEnabled  = "enabled"
 	ThinkingTypeDisabled = "disabled"
@@ -34,4 +34,17 @@ const (
 // provider's default-on thinking mode off.
 func ThinkingDisabled() *Thinking {
 	return &Thinking{Type: ThinkingTypeDisabled}
+}
+
+// ThinkingEnabled returns the explicit thinking switch. The matching effort is
+// carried on Request.ReasoningEffort and is required by Request.Validate.
+func ThinkingEnabled() *Thinking {
+	return &Thinking{Type: ThinkingTypeEnabled}
+}
+
+// ValidReasoningEffort reports whether effort is one of the Router's accepted
+// reasoning-effort values. It is the single allowlist for both codec and
+// trusted configuration validation.
+func ValidReasoningEffort(effort string) bool {
+	return validReasoningEffort(effort)
 }

@@ -39,6 +39,11 @@ func (h *Handler) handleDispatch(w http.ResponseWriter, r *http.Request) {
 		writeRejection(w, http.StatusBadRequest, codeInvalidEnvelope, nil, "content type must be application/json")
 		return
 	}
+	projectionVersion, ok := parseProjectionVersionHeader(r.Header.Get(ProjectionVersionHeader))
+	if !ok {
+		writeRejection(w, http.StatusUnprocessableEntity, codeUnsupportedContract, nil, "unsupported projection version")
+		return
+	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 	if err != nil {
 		writeRejection(w, http.StatusBadRequest, codeInvalidEnvelope, nil, "request body could not be read")
@@ -50,7 +55,7 @@ func (h *Handler) handleDispatch(w http.ResponseWriter, r *http.Request) {
 		writeRejection(w, admission.EnvelopeStatus(err), admission.EnvelopeCode(err), nil, admission.EnvelopeCode(err))
 		return
 	}
-	dispatch, err := h.svc.Begin(r.Context(), req)
+	dispatch, err := h.svc.Begin(WithProjectionVersion(r.Context(), projectionVersion), req)
 	if err != nil {
 		writeDispatchError(w, req.Call, err)
 		return

@@ -11,6 +11,8 @@ import (
 
 func strPtr(s string) *string { return &s }
 
+func indexPtr(v int) *int { return &v }
+
 func enabledRequest(effort string) *Request {
 	return &Request{
 		Model:           defaultModel,
@@ -293,6 +295,46 @@ func TestRequestRejectsProviderServerTools(t *testing.T) {
 		`{"type":"function","function":{"name":"read_file"}},{"type":"deepseek_web_search"}]}`
 	if _, err := DecodeRequest([]byte(mixed)); !errors.Is(err, ErrUnsupported) {
 		t.Fatalf("mixed tools = %v; want ErrUnsupported", err)
+	}
+}
+
+func TestResponseOnlyToolCallIndexIsRejectedInRequests(t *testing.T) {
+	body := `{"model":"deepseek-flash","messages":[{"role":"assistant","content":"","tool_calls":[` +
+		`{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{}"}}]}],` +
+		`"thinking":{"type":"disabled"}}`
+	if _, err := DecodeRequest([]byte(body)); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("DecodeRequest(with response-only index) = %v; want ErrInvalidRequest", err)
+	}
+	req := &Request{
+		Model: defaultModel,
+		Messages: []Message{{
+			Role: RoleAssistant,
+			ToolCalls: []ToolCall{{
+				ID: "call_1", Type: ToolTypeFunction, Index: indexPtr(0),
+				Function: FunctionCall{Name: "read_file", Arguments: "{}"},
+			}},
+		}},
+		Thinking: ThinkingDisabled(),
+	}
+	if _, err := EncodeRequest(req); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("EncodeRequest(with response-only index) = %v; want ErrInvalidRequest", err)
+	}
+	// The same field remains valid and preserved on response decoding.
+	resp, err := DecodeResponse([]byte(`{
+		"id":"c1","object":"chat.completion","created":1,"model":"deepseek-flash",
+		"choices":[{"index":0,"message":{"role":"assistant","content":"",
+			"tool_calls":[
+				{"index":0,"id":"call_0","type":"function","function":{"name":"read_file","arguments":"{}"}},
+				{"index":1,"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{}"}}
+			]},"finish_reason":"tool_calls"}]
+	}`))
+	if err != nil {
+		t.Fatalf("DecodeResponse: %v", err)
+	}
+	calls := resp.Choices[0].Message.ToolCalls
+	if len(calls) != 2 || calls[0].Index == nil || *calls[0].Index != 0 ||
+		calls[1].Index == nil || *calls[1].Index != 1 {
+		t.Fatalf("response tool indexes = %+v; want 0 and 1", calls)
 	}
 }
 

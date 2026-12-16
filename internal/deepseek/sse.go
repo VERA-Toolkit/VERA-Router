@@ -428,9 +428,11 @@ func (a *assembler) build() *Response {
 			if !tb.touched {
 				continue
 			}
+			index := tb.index
 			msg.ToolCalls = append(msg.ToolCalls, ToolCall{
 				ID:       tb.id,
 				Type:     tb.typ,
+				Index:    &index,
 				Function: FunctionCall{Name: tb.name, Arguments: tb.args.String()},
 			})
 		}

@@ -261,6 +261,70 @@ func TestInterruptedProviderFinishCarriesReportedFacts(t *testing.T) {
 	}
 }
 
+func TestInterruptedFinishMissingOrPartialUsageStaysUnknown(t *testing.T) {
+	cases := []struct {
+		name      string
+		usage     *deepseek.Usage
+		wantUsage bool
+		wantRaw   string
+	}{
+		{"missing usage", nil, false, ""},
+		{"empty usage object", &deepseek.Usage{}, true, `{}`},
+		{"partial usage only total", &deepseek.Usage{TotalTokens: intPtr(15)}, true, `{"total_tokens":15}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, store, sender := newServiceHarness(t, enabledConfig(), nil)
+			req := testStartRequest(t, testCall(t), enabledRequestBytes(t, "deepseek-flash", deepseek.ReasoningEffortLow, nil))
+			store.put(req)
+			sender.action = func(context.Context, []byte, deepseek.DeltaFunc, deepseek.ReasoningDeltaFunc, deepseek.ToolCallFunc) *deepseek.StreamResult {
+				resp := completedWithFinish("partial", deepseek.FinishReasonAborted)
+				resp.Model = "deepseek-flash"
+				resp.SystemFingerprint = "fp_partial"
+				resp.Usage = tc.usage
+				return &deepseek.StreamResult{Status: deepseek.StreamCompleted, Response: resp}
+			}
+			d, err := svc.Begin(WithProjectionVersion(context.Background(), ProjectionVersionV2), req)
+			if err != nil {
+				t.Fatalf("Begin: %v", err)
+			}
+			terminal := lastEvent(t, collect(t, d))
+			if terminal.Type != EventCallInterrupted || terminal.Reason != deepseek.FinishReasonAborted {
+				t.Fatalf("terminal = (%q,%q); want interrupted/%q", terminal.Type, terminal.Reason, deepseek.FinishReasonAborted)
+			}
+			if terminal.Knowledge.Content != knowledgeInterrupted {
+				t.Fatalf("knowledge content = %q; want interrupted", terminal.Knowledge.Content)
+			}
+			if terminal.Knowledge.Cost != knowledgeUnknown {
+				t.Fatalf("knowledge cost = %q; want unknown without prompt/completion basis", terminal.Knowledge.Cost)
+			}
+			if terminal.Estimate != nil {
+				t.Fatalf("estimate = %+v; want nil", terminal.Estimate)
+			}
+			if (terminal.Usage != nil) != tc.wantUsage {
+				t.Fatalf("usage = %+v; want present=%v", terminal.Usage, tc.wantUsage)
+			}
+			shape := eventWireMap(t, terminal)
+			if _, ok := shape["local_price_estimate"]; ok {
+				t.Fatalf("partial/missing usage produced an estimate: %s", shape["local_price_estimate"])
+			}
+			raw, hasUsage := shape["usage"]
+			if hasUsage != tc.wantUsage {
+				t.Fatalf("usage wire present = %v; want %v", hasUsage, tc.wantUsage)
+			}
+			if tc.wantUsage && string(raw) != tc.wantRaw {
+				t.Fatalf("usage wire = %s; want %s (missing stays omitted, never zero)", raw, tc.wantRaw)
+			}
+			if !strings.Contains(string(shape["knowledge"]), `"cost":"unknown"`) {
+				t.Fatalf("knowledge wire = %s; want cost unknown", shape["knowledge"])
+			}
+			if terminal.ServedModel != "deepseek-flash" || terminal.SystemFingerprint != "fp_partial" {
+				t.Fatalf("observed model identity lost on interrupted: served=%q fp=%q", terminal.ServedModel, terminal.SystemFingerprint)
+			}
+		})
+	}
+}
+
 func TestV2ReasoningContentPresenceEmptyVsAbsent(t *testing.T) {
 	cases := []struct {
 		name      string

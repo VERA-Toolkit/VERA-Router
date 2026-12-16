@@ -19,7 +19,9 @@
   completion breakdown and is never added again. Decode `system_fingerprint`
   and non-stream `tool_calls[].index`; unknown non-null response/SSE fields
   produce bounded metadata-only diagnostics (escaped path, length, sha256; no
-  raw values).
+  raw values). SSE tool calls retain their provider index so streamed and
+  non-streamed multi-call responses compare equal; request history rejects the
+  response-only `tool_calls[].index` field.
 - The managed model chain adds the trusted `VERA_ROUTER_DEEPSEEK_THINKING`
   capability gate (default disabled; `enabled` permits legal enabled requests
   and still admits disabled auxiliary calls) and version-negotiated projection
@@ -36,6 +38,8 @@
   for explicit thinking/effort rejection, disabled reasoning injection, empty
   vs absent reasoning presence, usage empty/missing/zero cases, interrupted
   facts, server-tool response fixtures and old v1 decoder compatibility.
+  Interrupted calls with missing or partial usage keep cost unknown and emit
+  only the presence-bearing fields actually reported.
 - Project provider tool-call fragments as `tool_call.delta` events in the
   managed dispatch stream. A fragment is emitted verbatim (index,
   `tool_call_id`, name, argument fragment) and is never assembled, parsed or

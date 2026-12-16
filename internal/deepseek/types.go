@@ -99,10 +99,11 @@ type FunctionDef struct {
 type ToolCall struct {
 	ID   string `json:"id"`
 	Type string `json:"type"`
-	// Index is the provider's non-stream tool-call ordering field when present.
-	// It is optional and omitted on re-encode when zero so assistant history
-	// requests keep their existing shape.
-	Index    int          `json:"index,omitempty"`
+	// Index is the provider's non-stream response tool-call ordering field.
+	// It is response-only: Request.Validate rejects it on request history, so
+	// the request whitelist still extends only with reasoning_effort and
+	// assistant reasoning_content.
+	Index    *int         `json:"index,omitempty"`
 	Function FunctionCall `json:"function"`
 }
 
@@ -193,6 +194,11 @@ func (r *Request) Validate() error {
 	for i := range r.Messages {
 		if err := r.Messages[i].Validate(); err != nil {
 			return fmt.Errorf("messages[%d]: %w", i, err)
+		}
+		for j := range r.Messages[i].ToolCalls {
+			if r.Messages[i].ToolCalls[j].Index != nil {
+				return fmt.Errorf("%w: messages[%d].tool_calls[%d]: index is a response-only field", ErrInvalidRequest, i, j)
+			}
 		}
 	}
 	for i := range r.Tools {

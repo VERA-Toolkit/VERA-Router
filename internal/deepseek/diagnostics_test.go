@@ -78,7 +78,7 @@ func TestResponseToolCallIndexIsKnownField(t *testing.T) {
 		t.Fatalf("diagnostics = %+v; non-stream tool_calls index must be a known field", resp.Diagnostics)
 	}
 	calls := resp.Choices[0].Message.ToolCalls
-	if len(calls) != 1 || calls[0].ID != "call_1" || calls[0].Index != 0 {
+	if len(calls) != 1 || calls[0].ID != "call_1" || calls[0].Index == nil || *calls[0].Index != 0 {
 		t.Fatalf("tool_calls = %+v", calls)
 	}
 }

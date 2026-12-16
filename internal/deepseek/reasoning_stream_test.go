@@ -49,7 +49,7 @@ const reasoningNonStreamResponse = `{
       "content": "Let me look.",
       "reasoning_content": "First I think. Second I plan.",
       "tool_calls": [
-        {"id":"call_a","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}}
+        {"index":0,"id":"call_a","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}}
       ]
     },
     "finish_reason": "tool_calls"

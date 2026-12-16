@@ -46,7 +46,7 @@ VERA_ROUTER_PG_DSN='postgres://user@127.0.0.1:PORT/vera_router?sslmode=disable' 
 
 ## Thinking and effort
 
-- 请求必须由受信调用方显式携带 `thinking.type`（缺失在 codec 与准入两侧都拒绝，不依赖供方默认）；`disabled` 不带 `reasoning_effort`，并拒绝任何 assistant `reasoning_content` 原始键存在（包括显式空串）；`enabled` 必须带 `low`/`high`/`max` 之一。其他值（含 `none`、`medium`、`ultra`、`minimal`、`xhigh` 及未知别名）在本地拒绝，不依赖供方宽容。`deepseek_web_search` / `deepseek_read_url` 等服务端工具类型在本地拒绝，不声明自动联网。
+- 请求必须由受信调用方显式携带 `thinking.type`（缺失在 codec 与准入两侧都拒绝，不依赖供方默认）；`disabled` 不带 `reasoning_effort`，并拒绝任何 assistant `reasoning_content` 原始键存在（包括显式空串）；`enabled` 必须带 `low`/`high`/`max` 之一。其他值（含 `none`、`medium`、`ultra`、`minimal`、`xhigh` 及未知别名）在本地拒绝，不依赖供方宽容。`deepseek_web_search` / `deepseek_read_url` 等服务端工具类型在本地拒绝，不声明自动联网。请求白名单只扩展 `reasoning_effort` 与 assistant `reasoning_content`；响应侧非流式 `tool_calls[].index` 仅用于响应解码与流/非流一致投影，请求历史携带 `index` 会在 `Request.Validate` 本地拒绝。
 - `VERA_ROUTER_DEEPSEEK_THINKING` 为受信能力闸：缺省或 `disabled` 只接受显式 disabled 请求；`enabled` 允许带合法 effort 的 enabled 请求，同时仍接受显式 disabled 的辅助调用（如 title/summary）。具体 effort 由受信调用方在请求字节中携带，Router 只校验不改写。
 - **显式投影版本协商**：dispatch 请求头 `X-VERA-Projection-Version` 缺省或 `1` 得到原 v1 事件形状（字节/事件类型不变，旧 Agent 严格解码器仍可消费 disabled 默认路径）；只有带 `2` 的调用才得到 `version:2` 的新信封。未知版本以 HTTP 422 `unsupported_contract` 本地拒绝（零上游发送）。enabled 思考请求必须使用 v2，否则本地拒绝，避免丢失 reasoning。
 - v2 内部投影（仅 Router→Agent，不新增公开 Client 事件）：

@@ -46,9 +46,9 @@ VERA_ROUTER_PG_DSN='postgres://user@127.0.0.1:PORT/vera_router?sslmode=disable' 
 
 ## Stream failure classification
 
-- 读取供方 SSE 响应体时发生的底层 read/transport/context 错误是**传输读取失败，不是供方 payload 格式错误**：`deepseek` 以 `ErrStreamRead` 保留底层 cause（`errors.Is` 可识别 `context.Canceled`/`context.DeadlineExceeded`），Router 将其映射为 `call.failed` + `provider_error`（`Message` 为有界 `providerMessage`，不新增专用错误码，cost 仍为 `unknown`）。
+- 读取供方 SSE 响应体时发生的底层 read/transport/context 错误是**传输读取失败，不是供方 payload 格式错误**：`deepseek` 以 `ErrStreamRead` 保留底层 cause（`errors.Is` 可识别 `context.Canceled`/`context.DeadlineExceeded`），Router 将其映射为 `call.failed` + `provider_error`（`Message` 为有界 `providerMessage`，不新增专用错误码，cost 仍为 `unknown`）。响应头返回前的传输错误同样保留底层 cause：仍命中 `ErrProviderTransport`，同时 `context.Canceled`/`context.DeadlineExceeded` 按下一项分类，而不是归为 `provider_error`。
 - `context.Canceled` 仍映射为 `call.interrupted`（`reason=request_canceled`、`error.code=canceled`），`context.DeadlineExceeded` 映射为 `call.failed`（`deadline_exceeded`）；真正畸形的 SSE/JSON、不支持的取值以及既有越界限制仍是 `decode_error`（超长 SSE 行的 `bufio.ErrTooLong` 仍为 `ErrMalformed`）。未完成流的既有 `stream_truncated`/`stream_incomplete` 语义不变。
-- 这些路径仅由确定性测试覆盖（不调用真实供方）；不声称历史 M3 disabled 重试故障已在本地真实复现。
+- 这些路径由确定性测试与本地 loopback `httptest` 覆盖，不调用真实供方；不声称已在真实供方环境复现。
 
 ## Thinking and effort
 

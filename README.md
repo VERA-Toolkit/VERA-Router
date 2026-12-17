@@ -44,6 +44,12 @@ VERA_ROUTER_PG_DSN='postgres://user@127.0.0.1:PORT/vera_router?sslmode=disable' 
 | 开发 stub | `POST /dev/synthetic/chat` 返回明确标注的合成响应，证明 codec/wiring 能对上 |
 | 持久化 | PostgreSQL（pgx v5）为主；无 DSN 时 SQLite bootstrap |
 
+## Stream failure classification
+
+- 读取供方 SSE 响应体时发生的底层 read/transport/context 错误是**传输读取失败，不是供方 payload 格式错误**：`deepseek` 以 `ErrStreamRead` 保留底层 cause（`errors.Is` 可识别 `context.Canceled`/`context.DeadlineExceeded`），Router 将其映射为 `call.failed` + `provider_error`（`Message` 为有界 `providerMessage`，不新增专用错误码，cost 仍为 `unknown`）。
+- `context.Canceled` 仍映射为 `call.interrupted`（`reason=request_canceled`、`error.code=canceled`），`context.DeadlineExceeded` 映射为 `call.failed`（`deadline_exceeded`）；真正畸形的 SSE/JSON、不支持的取值以及既有越界限制仍是 `decode_error`（超长 SSE 行的 `bufio.ErrTooLong` 仍为 `ErrMalformed`）。未完成流的既有 `stream_truncated`/`stream_incomplete` 语义不变。
+- 这些路径仅由确定性测试覆盖（不调用真实供方）；不声称历史 M3 disabled 重试故障已在本地真实复现。
+
 ## Thinking and effort
 
 - 请求必须由受信调用方显式携带 `thinking.type`（缺失在 codec 与准入两侧都拒绝，不依赖供方默认）；`disabled` 不带 `reasoning_effort`，并拒绝任何 assistant `reasoning_content` 原始键存在（包括显式空串）；`enabled` 必须带 `low`/`high`/`max` 之一。其他值（含 `none`、`medium`、`ultra`、`minimal`、`xhigh` 及未知别名）在本地拒绝，不依赖供方宽容。`deepseek_web_search` / `deepseek_read_url` 等服务端工具类型在本地拒绝，不声明自动联网。请求白名单只扩展 `reasoning_effort` 与 assistant `reasoning_content`；响应侧非流式 `tool_calls[].index` 仅用于响应解码与流/非流一致投影，请求历史携带 `index` 会在 `Request.Validate` 本地拒绝。

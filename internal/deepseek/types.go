@@ -15,7 +15,12 @@ var (
 	ErrUnsupported    = errors.New("deepseek: unsupported value")
 	ErrTruncated      = errors.New("deepseek: stream truncated before [DONE]")
 	ErrIncomplete     = errors.New("deepseek: stream ended with [DONE] but no finish_reason")
-	ErrProvider       = errors.New("deepseek: provider error")
+	// ErrStreamRead wraps an underlying reader failure while consuming an SSE
+	// response body. It is a transport/read failure, not a malformed payload;
+	// the cause is preserved for errors.Is (including context cancellation and
+	// deadline expiry).
+	ErrStreamRead = errors.New("deepseek: stream read failed")
+	ErrProvider   = errors.New("deepseek: provider error")
 )
 
 // Message roles.

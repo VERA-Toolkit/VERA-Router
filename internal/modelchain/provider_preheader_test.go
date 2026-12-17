@@ -207,3 +207,53 @@ func TestDispatchPreHeaderCancelThroughHTTPSenderIsInterruptedRequestCanceled(t 
 		t.Fatalf("Stop = (%q,%q); want already_finished/unknown", stop.Result, stop.Availability)
 	}
 }
+
+// TestDispatchPreHeaderTransportFailureIsProviderTransportError covers the
+// non-context transport failures before response headers arrive: a request
+// build failure and a refused connection to a loopback server that is already
+// closed. Both are provider_transport_error, not provider_error or
+// decode_error, and their messages stay bounded without the configured secret.
+func TestDispatchPreHeaderTransportFailureIsProviderTransportError(t *testing.T) {
+	closed := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closedURL := closed.URL
+	closed.Close()
+
+	cases := []struct {
+		name     string
+		baseURL  string
+		wantPart string
+	}{
+		{name: "request build failure", baseURL: "http://[::1", wantPart: "build request"},
+		{name: "connection failure before headers", baseURL: closedURL, wantPart: "provider transport failed"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig()
+			cfg.BaseURL = tc.baseURL
+			store := newFakeStore()
+			svc := NewService(store, fixedConfigLoader(cfg, nil), func(Config) Sender { return NewHTTPSender(cfg) })
+			req := testStartRequest(t, testCall(t), validRequestBytes(t))
+			store.put(req)
+			d, err := svc.Begin(context.Background(), req)
+			if err != nil {
+				t.Fatalf("Begin: %v", err)
+			}
+			events := collect(t, d)
+			terminal := lastEvent(t, events)
+			if terminal.Type != EventCallFailed || terminal.Code != codeProviderTransportError {
+				t.Fatalf("terminal = (%q,%q,%q); want call.failed/provider_transport_error", terminal.Type, terminal.Code, terminal.Message)
+			}
+			if !strings.Contains(terminal.Message, tc.wantPart) {
+				t.Fatalf("message = %q; want it to contain %q", terminal.Message, tc.wantPart)
+			}
+			if terminal.Knowledge.Content == knowledgeEnded || terminal.Knowledge.Cost != knowledgeUnknown || terminal.Usage != nil {
+				t.Fatalf("terminal knowledge/usage = %+v/%+v; must not claim completion or settled cost", terminal.Knowledge, terminal.Usage)
+			}
+			assertNoCompletedAndNoSecret(t, events)
+			stop := svc.Stop(context.Background(), req.Call)
+			if stop.Result != StopAlreadyFinished || stop.Availability != availabilityAvailable {
+				t.Fatalf("Stop = (%q,%q); want already_finished/available", stop.Result, stop.Availability)
+			}
+		})
+	}
+}

@@ -2,19 +2,25 @@
 
 ## Unreleased
 
-- Classify an SSE response-body read failure as a transport failure rather than
-  a payload decode error: `deepseek` now exposes `ErrStreamRead` with the
-  underlying reader cause preserved for `errors.Is`, and the managed model chain
-  maps it to `call.failed`/`provider_error` (bounded `providerMessage`, cost
-  still unknown). Wrapped `context.Canceled` keeps the interrupted
-  `request_canceled` classification and wrapped `context.DeadlineExceeded` now
-  reaches `deadline_exceeded`; overlong SSE lines, malformed SSE/JSON,
-  unsupported values and out-of-range indexes remain `decode_error`.
-  `stream_truncated`/`stream_incomplete` semantics are unchanged. Pre-header
-  transport errors also preserve the underlying cause for `errors.Is` while
-  keeping `ErrProviderTransport` identity, so pre-header cancellation/deadline
-  keep the same classifications. Covered by deterministic and loopback-httptest
-  tests only; no live provider reproduction is claimed.
+- Classify provider transport failures separately from provider-reported
+  errors: `deepseek.ErrStreamRead` (SSE response-body read failure, underlying
+  reader cause preserved for `errors.Is`) and `ErrProviderTransport` (pre-header
+  request-build/dial/TLS/connection failure, underlying cause also preserved)
+  now map to `call.failed`/`error.code=provider_transport_error` (bounded
+  `providerMessage`, cost still unknown). `provider_error` stays for non-200
+  HTTP statuses (including 400, 429 and 5xx), non-SSE response content types
+  and provider error envelopes (`deepseek.ErrProvider`). Wrapped
+  `context.Canceled` keeps the interrupted `request_canceled` classification
+  and wrapped `context.DeadlineExceeded` still reaches `deadline_exceeded`,
+  taking precedence over the transport class; overlong SSE lines, malformed
+  SSE/JSON, unsupported values, incomplete/truncated payloads and out-of-range
+  indexes remain `decode_error`. `stream_truncated`/`stream_incomplete`
+  semantics are unchanged. `provider_transport_error` is a new value of the
+  existing closed `call.failed.error.code` field: no new JSON or storage
+  fields and no message-based classification; consumers that do not recognize
+  the value treat it as an unknown provider failure (fail-closed). Covered by
+  deterministic and loopback-httptest tests only; no live provider
+  reproduction is claimed.
 - Support explicit thinking/effort in the Chat Completions codec: `thinking.type`
   is required (`enabled`/`disabled`), `reasoning_effort` accepts only
   `low`/`high`/`max` and is required for `enabled` and forbidden for `disabled`

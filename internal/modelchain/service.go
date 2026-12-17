@@ -428,9 +428,12 @@ func (d *Dispatch) classifyCompleted(result *deepseek.StreamResult) (Event, reco
 }
 
 // classifyNonCompleted keeps the existing interrupted/failed classification for
-// truncated, incomplete and failed streams. A response-body read failure is a
-// provider transport failure (provider_error), never a payload decode error;
-// cancellation and deadline expiry keep their own classifications.
+// truncated, incomplete and failed streams. A response-body read failure or a
+// pre-header transport failure is a provider transport failure
+// (provider_transport_error), never a provider-reported error and never a
+// payload decode error. Cancellation and deadline expiry keep their own
+// classifications and take precedence; provider status, content type and
+// error-envelope failures stay provider_error.
 func (d *Dispatch) classifyNonCompleted(result *deepseek.StreamResult, cur Knowledge) (Event, recordedOutcome) {
 	switch result.Status {
 	case deepseek.StreamTruncated:
@@ -454,7 +457,10 @@ func (d *Dispatch) classifyNonCompleted(result *deepseek.StreamResult, cur Knowl
 	case errors.Is(err, context.DeadlineExceeded):
 		return Event{Type: EventCallFailed, Call: d.call, Knowledge: cur, Code: codeDeadlineExceeded, Message: "the call deadline expired"},
 			recordedOutcome{knowledge: cur, availability: availabilityUnknown}
-	case errors.Is(err, deepseek.ErrStreamRead), errors.Is(err, ErrProviderTransport), errors.Is(err, ErrProviderStatus), errors.Is(err, ErrProviderContentType), errors.Is(err, deepseek.ErrProvider):
+	case errors.Is(err, deepseek.ErrStreamRead), errors.Is(err, ErrProviderTransport):
+		return Event{Type: EventCallFailed, Call: d.call, Knowledge: cur, Code: codeProviderTransportError, Message: providerMessage(err)},
+			recordedOutcome{knowledge: cur, availability: availabilityAvailable}
+	case errors.Is(err, ErrProviderStatus), errors.Is(err, ErrProviderContentType), errors.Is(err, deepseek.ErrProvider):
 		return Event{Type: EventCallFailed, Call: d.call, Knowledge: cur, Code: codeProviderError, Message: providerMessage(err)},
 			recordedOutcome{knowledge: cur, availability: availabilityAvailable}
 	case errors.Is(err, deepseek.ErrMalformed), errors.Is(err, deepseek.ErrUnsupported), errors.Is(err, deepseek.ErrIncomplete), errors.Is(err, deepseek.ErrTruncated):

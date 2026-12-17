@@ -172,4 +172,21 @@ func TestProjectedEventWireIsStable(t *testing.T) {
 	if string(got) != want {
 		t.Fatalf("event wire = %s\nwant        = %s", got, want)
 	}
+
+	// The new transport code reuses the existing call.failed error object: it
+	// changes only the value of error.code and adds no JSON field.
+	transport := failed
+	transport.Code = codeProviderTransportError
+	got, err = transport.MarshalJSON()
+	if err != nil {
+		t.Fatalf("marshal transport failed event: %v", err)
+	}
+	want = `{"version":1,"type":"call.failed","call":` + fixtureCallJSON +
+		`,"knowledge":{"p1":"committed","dispatch":"started","content":"unknown","cost":"unknown"}` +
+		`,"reason":"provider failed","error":{"code":"provider_transport_error","message":"boom"}` +
+		`,"local_price_estimate":{"currency":"USD","unit":"micro-USD","input_tokens":1,"output_tokens":2,` +
+		`"input_micro_usd":3,"output_micro_usd":4,"total_micro_usd":7,"basis":"fixed-local-price, not a provider bill","settled":false}}`
+	if string(got) != want {
+		t.Fatalf("event wire = %s\nwant        = %s", got, want)
+	}
 }

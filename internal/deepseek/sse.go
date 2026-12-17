@@ -26,8 +26,8 @@ const maxToolCallsPerChoice = 256
 // StreamStatus classifies the terminal outcome of a decoded stream. Completed
 // with Response.Usage == nil means the stream finished and reported no usage
 // (usage=null); Truncated means it ended without [DONE]; Incomplete means it
-// ended with [DONE] but no finish_reason; Failed means a provider error event
-// or a local decode failure.
+// ended with [DONE] but no finish_reason; Failed means a provider error event,
+// a local decode failure, or a read failure while consuming the response body.
 // DeltaFunc receives one assistant content fragment as it is decoded. It is
 // called in stream order while the underlying reader is still being consumed,
 // so returning an error aborts the read; the returned StreamResult is then
@@ -149,7 +149,10 @@ func decodeStream(r io.Reader, onDelta DeltaFunc, onReasoning ReasoningDeltaFunc
 		if errors.Is(err, bufio.ErrTooLong) {
 			return a.fail(fmt.Errorf("%w: SSE line exceeds %d bytes", ErrMalformed, maxStreamLineBytes))
 		}
-		return a.fail(fmt.Errorf("%w: read stream: %v", ErrMalformed, err))
+		// The provider's response body could not be read to completion. That is
+		// a transport/read failure, never a payload format error; keep the
+		// cause so context cancellation and deadline expiry remain visible.
+		return a.fail(fmt.Errorf("%w: read stream: %w", ErrStreamRead, err))
 	}
 	if err := flush(); err != nil {
 		return a.fail(err)

@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Classify an SSE response-body read failure as a transport failure rather than
+  a payload decode error: `deepseek` now exposes `ErrStreamRead` with the
+  underlying reader cause preserved for `errors.Is`, and the managed model chain
+  maps it to `call.failed`/`provider_error` (bounded `providerMessage`, cost
+  still unknown). Wrapped `context.Canceled` keeps the interrupted
+  `request_canceled` classification and wrapped `context.DeadlineExceeded` now
+  reaches `deadline_exceeded`; overlong SSE lines, malformed SSE/JSON,
+  unsupported values and out-of-range indexes remain `decode_error`.
+  `stream_truncated`/`stream_incomplete` semantics are unchanged. Pre-header
+  transport errors also preserve the underlying cause for `errors.Is` while
+  keeping `ErrProviderTransport` identity, so pre-header cancellation/deadline
+  keep the same classifications. Covered by deterministic and loopback-httptest
+  tests only; no live provider reproduction is claimed.
 - Support explicit thinking/effort in the Chat Completions codec: `thinking.type`
   is required (`enabled`/`disabled`), `reasoning_effort` accepts only
   `low`/`high`/`max` and is required for `enabled` and forbidden for `disabled`

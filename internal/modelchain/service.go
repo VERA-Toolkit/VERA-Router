@@ -428,7 +428,9 @@ func (d *Dispatch) classifyCompleted(result *deepseek.StreamResult) (Event, reco
 }
 
 // classifyNonCompleted keeps the existing interrupted/failed classification for
-// truncated, incomplete and failed streams.
+// truncated, incomplete and failed streams. A response-body read failure is a
+// provider transport failure (provider_error), never a payload decode error;
+// cancellation and deadline expiry keep their own classifications.
 func (d *Dispatch) classifyNonCompleted(result *deepseek.StreamResult, cur Knowledge) (Event, recordedOutcome) {
 	switch result.Status {
 	case deepseek.StreamTruncated:
@@ -452,7 +454,7 @@ func (d *Dispatch) classifyNonCompleted(result *deepseek.StreamResult, cur Knowl
 	case errors.Is(err, context.DeadlineExceeded):
 		return Event{Type: EventCallFailed, Call: d.call, Knowledge: cur, Code: codeDeadlineExceeded, Message: "the call deadline expired"},
 			recordedOutcome{knowledge: cur, availability: availabilityUnknown}
-	case errors.Is(err, ErrProviderTransport), errors.Is(err, ErrProviderStatus), errors.Is(err, ErrProviderContentType), errors.Is(err, deepseek.ErrProvider):
+	case errors.Is(err, deepseek.ErrStreamRead), errors.Is(err, ErrProviderTransport), errors.Is(err, ErrProviderStatus), errors.Is(err, ErrProviderContentType), errors.Is(err, deepseek.ErrProvider):
 		return Event{Type: EventCallFailed, Call: d.call, Knowledge: cur, Code: codeProviderError, Message: providerMessage(err)},
 			recordedOutcome{knowledge: cur, availability: availabilityAvailable}
 	case errors.Is(err, deepseek.ErrMalformed), errors.Is(err, deepseek.ErrUnsupported), errors.Is(err, deepseek.ErrIncomplete), errors.Is(err, deepseek.ErrTruncated):

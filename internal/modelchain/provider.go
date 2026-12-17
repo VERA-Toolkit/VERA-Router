@@ -73,7 +73,7 @@ func (s *HTTPSender) Stream(ctx context.Context, originalRequest []byte, onDelta
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.baseURL+"/chat/completions", bytes.NewReader(originalRequest))
 	if err != nil {
-		return failedStream(fmt.Errorf("%w: build request: %v", ErrProviderTransport, err))
+		return failedStream(fmt.Errorf("%w: build request: %w", ErrProviderTransport, err))
 	}
 	req.Header.Set("Authorization", "Bearer "+s.apiKey)
 	req.Header.Set("Content-Type", "application/json")
@@ -81,7 +81,10 @@ func (s *HTTPSender) Stream(ctx context.Context, originalRequest []byte, onDelta
 
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return failedStream(fmt.Errorf("%w: %v", ErrProviderTransport, err))
+		// Keep the underlying cause (for example context.DeadlineExceeded or
+		// context.Canceled before response headers arrive) reachable through
+		// errors.Is while retaining the transport-failure identity.
+		return failedStream(fmt.Errorf("%w: %w", ErrProviderTransport, err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 

@@ -34,12 +34,21 @@ const (
 // Terminal error codes carried by call.failed. They identify the class of
 // failure without relaying a provider envelope.
 const (
-	codeProviderError    = "provider_error"
-	codeStreamTruncated  = "stream_truncated"
-	codeStreamIncomplete = "stream_incomplete"
-	codeDecodeError      = "decode_error"
-	codeDeadlineExceeded = "deadline_exceeded"
-	codeInternalError    = "internal_error"
+	// codeProviderError classifies a provider-reported failure: a non-200
+	// HTTP status, a provider error envelope or a response that is not an
+	// event stream. It never classifies a transport failure.
+	codeProviderError = "provider_error"
+	// codeProviderTransportError classifies a provider transport failure: a
+	// response-body read failure while consuming the SSE stream, or a
+	// pre-header transport failure (request build, dial/TLS, or the exchange
+	// before response headers arrive). Cancellation and deadline expiry keep
+	// their own classifications and payload decode errors stay decode_error.
+	codeProviderTransportError = "provider_transport_error"
+	codeStreamTruncated        = "stream_truncated"
+	codeStreamIncomplete       = "stream_incomplete"
+	codeDecodeError            = "decode_error"
+	codeDeadlineExceeded       = "deadline_exceeded"
+	codeInternalError          = "internal_error"
 	// codeUnsupportedResponseField is a bounded local failure: the provider
 	// response carried non-null fields this Router does not model. It is never
 	// reported as success, never a decode_error and never a fabricated

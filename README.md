@@ -46,8 +46,9 @@ VERA_ROUTER_PG_DSN='postgres://user@127.0.0.1:PORT/vera_router?sslmode=disable' 
 
 ## Stream failure classification
 
-- 读取供方 SSE 响应体时发生的底层 read/transport/context 错误是**传输读取失败，不是供方 payload 格式错误**：`deepseek` 以 `ErrStreamRead` 保留底层 cause（`errors.Is` 可识别 `context.Canceled`/`context.DeadlineExceeded`），Router 将其映射为 `call.failed` + `provider_error`（`Message` 为有界 `providerMessage`，不新增专用错误码，cost 仍为 `unknown`）。响应头返回前的传输错误同样保留底层 cause：仍命中 `ErrProviderTransport`，同时 `context.Canceled`/`context.DeadlineExceeded` 按下一项分类，而不是归为 `provider_error`。
-- `context.Canceled` 仍映射为 `call.interrupted`（`reason=request_canceled`、`error.code=canceled`），`context.DeadlineExceeded` 映射为 `call.failed`（`deadline_exceeded`）；真正畸形的 SSE/JSON、不支持的取值以及既有越界限制仍是 `decode_error`（超长 SSE 行的 `bufio.ErrTooLong` 仍为 `ErrMalformed`）。未完成流的既有 `stream_truncated`/`stream_incomplete` 语义不变。
+- 读取供方 SSE 响应体时发生的底层 read/transport/context 错误是**传输读取失败，不是供方 payload 格式错误**：`deepseek` 以 `ErrStreamRead` 保留底层 cause（`errors.Is` 可识别 `context.Canceled`/`context.DeadlineExceeded`），Router 将其映射为 `call.failed` + `error.code=provider_transport_error`（`Message` 仍为有界 `providerMessage`，cost 仍为 `unknown`）。响应头返回前的传输错误（请求构建失败，或建立连接/等待响应头之前的失败，仍命中 `ErrProviderTransport`）同样映射为 `provider_transport_error`；若其同时包装 `context.Canceled`/`context.DeadlineExceeded`，按下一项的优先分类处理，而不是归为 `provider_transport_error`。
+- `context.Canceled` 仍映射为 `call.interrupted`（`reason=request_canceled`、`error.code=canceled`），`context.DeadlineExceeded` 映射为 `call.failed`（`deadline_exceeded`）；`provider_error` 保留给供方自报失败：非 200 HTTP 状态（含 400/401/429/5xx）、非 SSE 的响应 Content-Type，以及供方错误 envelope（`deepseek.ErrProvider`）。真正畸形的 SSE/JSON、不支持的取值、不完整/截断的 payload 以及既有越界限制仍是 `decode_error`（超长 SSE 行的 `bufio.ErrTooLong` 仍为 `ErrMalformed`）。未完成流的既有 `stream_truncated`/`stream_incomplete` 语义不变。
+- `provider_transport_error` 是既有 `call.failed.error.code` 封闭词表的新取值：不新增 JSON 字段，不新增持久化字段，`providerMessage` 的有界单行语义不变；分类只依据错误身份（`errors.Is`），不读取 message 文本。Router 与 Agent 的 pin 应一起升级以识别新取值；不认识该取值的消费方必须按未知供方失败 fail-closed 处理，不得把它当作可重试类别。
 - 这些路径由确定性测试与本地 loopback `httptest` 覆盖，不调用真实供方；不声称已在真实供方环境复现。
 
 ## Thinking and effort

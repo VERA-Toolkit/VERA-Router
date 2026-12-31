@@ -204,11 +204,11 @@ func (m *Module) Discover(ctx context.Context, req contracts.MCPDiscoveryRequest
 	if m.closed.Load() {
 		return contracts.MCPDiscoveryResponse{}, ErrModuleClosed
 	}
-	if !m.enabled {
-		return refusalDiscovery(resp, contracts.MCPErrorModuleDisabled), nil
-	}
 	if err := req.Validate(); err != nil {
 		return refusalDiscovery(resp, contracts.MCPErrorInvalidRequest), nil
+	}
+	if !m.enabled {
+		return refusalDiscovery(resp, contracts.MCPErrorModuleDisabled), nil
 	}
 	target, ok := m.targets[targetKey(req.ServerID, req.Version)]
 	if !ok {
@@ -216,6 +216,13 @@ func (m *Module) Discover(ctx context.Context, req contracts.MCPDiscoveryRequest
 	}
 	discCtx, cancel := context.WithTimeout(ctx, contracts.MCPDefaultCallTimeout())
 	defer cancel()
+	select {
+	case m.sem <- struct{}{}:
+		defer func() { <-m.sem }()
+	case <-discCtx.Done():
+		status, code := outcomeFor(discCtx.Err(), false)
+		return refusalDiscoveryStatus(resp, status, code), nil
+	}
 	client, status, code := m.openClient(discCtx, target, req.Constraints)
 	if client == nil {
 		return refusalDiscoveryStatus(resp, status, code), nil
@@ -309,11 +316,11 @@ func (m *Module) Call(ctx context.Context, req contracts.MCPCallRequest) (contra
 	if m.closed.Load() {
 		return contracts.MCPCallResponse{}, ErrModuleClosed
 	}
-	if !m.enabled {
-		return refusalCall(resp, contracts.MCPStatusRefused, contracts.MCPErrorModuleDisabled), nil
-	}
 	if err := req.Validate(); err != nil {
 		return refusalCall(resp, contracts.MCPStatusRefused, contracts.MCPErrorInvalidRequest), nil
+	}
+	if !m.enabled {
+		return refusalCall(resp, contracts.MCPStatusRefused, contracts.MCPErrorModuleDisabled), nil
 	}
 	target, ok := m.targets[targetKey(req.ServerID, req.Version)]
 	if !ok {
@@ -459,6 +466,8 @@ func outcomeFor(err error, isCall bool) (contracts.MCPStatus, contracts.MCPError
 		return contracts.MCPStatusRefused, contracts.MCPErrorTooManyPages
 	case errors.Is(err, errTooManyTools):
 		return contracts.MCPStatusRefused, contracts.MCPErrorTooManyTools
+	case errors.Is(err, errRequestTooLarge):
+		return contracts.MCPStatusRefused, contracts.MCPErrorInvalidRequest
 	case errors.Is(err, errMessageTooLarge):
 		if isCall {
 			return contracts.MCPStatusUnknown, contracts.MCPErrorResponseTooLarge

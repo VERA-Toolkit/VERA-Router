@@ -17,6 +17,7 @@ import (
 // credentials or payload bytes in their text.
 var (
 	errMessageTooLarge       = errors.New("mcp: message exceeds size bound")
+	errRequestTooLarge       = errors.New("mcp: request exceeds size bound")
 	errProtocol              = errors.New("mcp: protocol error")
 	errDisconnected          = errors.New("mcp: connection lost")
 	errServerUnavailable     = errors.New("mcp: server unavailable")
@@ -96,7 +97,7 @@ func encodeRPCRequest(id, method string, params json.RawMessage) ([]byte, error)
 		return nil, errProtocol
 	}
 	if len(line) > contracts.MCPMaxMessageBytes {
-		return nil, errMessageTooLarge
+		return nil, errRequestTooLarge
 	}
 	return line, nil
 }

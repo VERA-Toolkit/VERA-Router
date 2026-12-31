@@ -26,12 +26,14 @@ var stdioSystemEnvWhitelist = []string{
 }
 
 type stdioClient struct {
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	stdout *bufio.Reader
-	mu     sync.Mutex
-	nextID int
-	closed bool
+	cmd        *exec.Cmd
+	stdin      io.WriteCloser
+	stdoutFile io.ReadCloser
+	stdout     *bufio.Reader
+	stopWatch  func() bool
+	mu         sync.Mutex
+	nextID     int
+	closed     bool
 }
 
 func buildStdioEnv(target ServerTarget, secrets SecretResolver) ([]string, error) {
@@ -92,10 +94,16 @@ func startStdio(ctx context.Context, target ServerTarget, secrets SecretResolver
 		return nil, fmt.Errorf("%w: stdout pipe", errServerUnavailable)
 	}
 	cmd.Stderr = io.Discard
+	cmd.WaitDelay = 2 * time.Second
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("%w: start child process", errServerUnavailable)
 	}
-	return &stdioClient{cmd: cmd, stdin: stdin, stdout: bufio.NewReaderSize(stdout, 64<<10)}, nil
+	c := &stdioClient{cmd: cmd, stdin: stdin, stdoutFile: stdout, stdout: bufio.NewReaderSize(stdout, 64<<10)}
+	c.stopWatch = context.AfterFunc(ctx, func() {
+		_ = stdin.Close()
+		_ = stdout.Close()
+	})
+	return c, nil
 }
 
 func (c *stdioClient) call(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *rpcError, error) {
@@ -159,7 +167,11 @@ func (c *stdioClient) close() error {
 	}
 	c.closed = true
 	c.mu.Unlock()
+	if c.stopWatch != nil {
+		c.stopWatch()
+	}
 	_ = c.stdin.Close()
+	_ = c.stdoutFile.Close()
 	if c.cmd.Process != nil {
 		_ = c.cmd.Process.Kill()
 	}

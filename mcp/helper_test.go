@@ -77,16 +77,40 @@ func runStdioHelper() {
 			if mode == "no_tools_capability" {
 				caps = map[string]any{}
 			}
+			instructions := "synthetic stdio fixture"
+			if mode == "instructions_too_large" {
+				instructions = strings.Repeat("x", 64<<10+1)
+			}
 			writeHelperResult(req.ID, map[string]any{
 				"resultType":        "complete",
 				"supportedVersions": []string{"2026-07-28"},
 				"capabilities":      caps,
-				"instructions":      "synthetic stdio fixture",
+				"instructions":      instructions,
 				"_meta": map[string]any{
 					"io.modelcontextprotocol/serverInfo": map[string]any{"name": "fixture-stdio", "version": "1.0.0"},
 				},
 			})
 		case "tools/list":
+			if mode == "too_many_tools" {
+				tools := make([]any, 0, 1025)
+				for i := 0; i < 1025; i++ {
+					tools = append(tools, map[string]any{"name": "t" + strconv.Itoa(i), "description": "d", "inputSchema": map[string]any{"type": "object"}})
+				}
+				writeHelperResult(req.ID, map[string]any{"resultType": "complete", "tools": tools})
+				continue
+			}
+			if mode == "duplicate_tool_name" {
+				writeHelperResult(req.ID, map[string]any{"resultType": "complete", "tools": []any{helperTool("dup"), helperTool("dup")}})
+				continue
+			}
+			if mode == "repeated_cursor" {
+				writeHelperResult(req.ID, map[string]any{"resultType": "complete", "tools": []any{}, "nextCursor": "same"})
+				continue
+			}
+			if mode == "invalid_descriptor" {
+				writeHelperResult(req.ID, map[string]any{"resultType": "complete", "tools": []any{map[string]any{"name": "bad name", "description": "x"}}})
+				continue
+			}
 			if mode == "too_many_pages" {
 				pages++
 				writeHelperResult(req.ID, map[string]any{"resultType": "complete", "tools": []any{}, "nextCursor": "c" + strconv.Itoa(pages)})
@@ -138,7 +162,7 @@ func runHelperTool(id json.RawMessage, name string) {
 	case "fail_tool":
 		writeHelperResult(id, map[string]any{"resultType": "complete", "content": []any{map[string]any{"type": "text", "text": "tool failed"}}, "isError": true})
 	case "slow":
-		time.Sleep(3 * time.Second)
+		time.Sleep(2 * time.Second)
 		writeHelperResult(id, map[string]any{"resultType": "complete", "content": []any{}, "isError": false})
 	case "big_response":
 		text := strings.Repeat("x", 4<<20+1024)

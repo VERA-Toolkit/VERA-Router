@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- MCP gateway hardening: HTTP anonymous loopback plaintext is limited to `http` loopback endpoints only (`https` always requires a bearer credential ref); stdio children set `WaitDelay` and close their pipes on cancellation/timeout; `Discover` shares the same 8-operation concurrency limit as `Call`; pre-send oversized request encoding maps to `refused/invalid_request`; `--mcp=off|on` dev flag (default off); direct VERA-Core dependency cleaned up.
+
 - Add the `mcp` gateway module (disabled by default via `mcp.Config.Enabled`):
   pinned protocol revision `2026-07-28` over stdio child processes and
   Streamable HTTP/TLS, `server/discover` + paged `tools/list` + `tools/call`,

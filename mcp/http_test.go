@@ -178,7 +178,7 @@ func (f *httpFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if r.Header.Get("Authorization") != "Bearer "+f.token {
+	if f.token != "" && r.Header.Get("Authorization") != "Bearer "+f.token {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
@@ -521,4 +521,99 @@ func TestHTTPDiscoverAndCallRefusals(t *testing.T) {
 		t.Fatalf("down discover = %+v, want refused/server_unavailable", downResp)
 	}
 	_ = modDown.Close()
+}
+
+func newLoopbackPlainFixture(t *testing.T) (*httpFixture, string) {
+	t.Helper()
+	fixture := &httpFixture{token: ""}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen loopback plain: %v", err)
+	}
+	server := &http.Server{Handler: fixture}
+	go func() { _ = server.Serve(ln) }()
+	t.Cleanup(func() { _ = server.Close(); _ = ln.Close() })
+	return fixture, testEndpoint("http", ln.Addr().String())
+}
+
+func newLoopbackTLSFixture(t *testing.T) (*httpFixture, string, *x509.CertPool) {
+	t.Helper()
+	fixture := &httpFixture{token: ""}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen loopback tls: %v", err)
+	}
+	cert, pool := selfSignedCert(t, "127.0.0.1")
+	tlsLn := tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
+	server := &http.Server{Handler: fixture}
+	go func() { _ = server.Serve(tlsLn) }()
+	t.Cleanup(func() { _ = server.Close(); _ = tlsLn.Close() })
+	return fixture, testEndpoint(testSchemeTLS, ln.Addr().String()), pool
+}
+
+func TestHTTPLoopbackPlaintextDevOptIn(t *testing.T) {
+	_, origin := newLoopbackPlainFixture(t)
+	cfg := Config{
+		Enabled: true, AllowLoopbackPlaintext: true,
+		Targets: []ServerTarget{{
+			ServerID: "loopfixture", Version: "v1", Transport: contracts.MCPTransportStreamableHTTP,
+			Endpoint: origin + "/mcp",
+		}},
+	}
+	mod, err := New(cfg)
+	if err != nil {
+		t.Fatalf("new loopback module: %v", err)
+	}
+	t.Cleanup(func() { _ = mod.Close() })
+	disc, err := mod.Discover(context.Background(), contracts.MCPDiscoveryRequest{
+		ServerID: "loopfixture", Version: "v1",
+		Constraints: contracts.MCPRoutingConstraints{ApprovedOrigins: []string{origin}},
+	})
+	if err != nil {
+		t.Fatalf("loopback discover error: %v", err)
+	}
+	if err := disc.Validate(); err != nil {
+		t.Fatalf("loopback discover response invalid: %v (%+v)", err, disc)
+	}
+	if disc.Status != contracts.MCPStatusOK || len(disc.Tools) != 9 {
+		t.Fatalf("loopback discover = %+v", disc)
+	}
+	call, err := mod.Call(context.Background(), contracts.MCPCallRequest{
+		ServerID: "loopfixture", Version: "v1", ToolName: "echo",
+		Constraints: contracts.MCPRoutingConstraints{ApprovedOrigins: []string{origin}},
+	})
+	if err != nil {
+		t.Fatalf("loopback call error: %v", err)
+	}
+	if call.Status != contracts.MCPStatusOK || call.IsError {
+		t.Fatalf("loopback call = %+v", call)
+	}
+
+	// https loopback is not exempted by AllowLoopbackPlaintext: it still needs a bearer credential ref.
+	tlsFixture, tlsOrigin, pool := newLoopbackTLSFixture(t)
+	tlsCfg := Config{
+		Enabled: true, AllowLoopbackPlaintext: true, TLSRootCAs: pool,
+		Targets: []ServerTarget{{
+			ServerID: "looptls", Version: "v1", Transport: contracts.MCPTransportStreamableHTTP,
+			Endpoint: tlsOrigin + "/mcp",
+		}},
+	}
+	tlsMod, err := New(tlsCfg)
+	if err != nil {
+		t.Fatalf("new loopback tls module: %v", err)
+	}
+	t.Cleanup(func() { _ = tlsMod.Close() })
+	tlsDisc, err := tlsMod.Discover(context.Background(), contracts.MCPDiscoveryRequest{
+		ServerID: "looptls", Version: "v1",
+		Constraints: contracts.MCPRoutingConstraints{ApprovedOrigins: []string{tlsOrigin}},
+	})
+	if err != nil {
+		t.Fatalf("https loopback anonymous discover error: %v", err)
+	}
+	if tlsDisc.Status != contracts.MCPStatusRefused || tlsDisc.ErrorCode != contracts.MCPErrorCredentialMissing {
+		t.Fatalf("https loopback anonymous discover = %+v, want refused/credential_missing", tlsDisc)
+	}
+	if tlsFixture.requestCount() != 0 {
+		t.Fatalf("https loopback anonymous request reached the server")
+	}
 }

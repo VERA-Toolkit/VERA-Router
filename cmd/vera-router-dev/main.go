@@ -41,6 +41,7 @@ import (
 	"github.com/VERA-Toolkit/VERA-Router/internal/modelchain"
 	"github.com/VERA-Toolkit/VERA-Router/internal/pgstore"
 	"github.com/VERA-Toolkit/VERA-Router/internal/sqlitestore"
+	"github.com/VERA-Toolkit/VERA-Router/mcp"
 )
 
 const (
@@ -64,6 +65,18 @@ const (
 	maxDevBodyBytes = 1 << 20 // 1 MiB
 )
 
+// parseMCPMode validates the --mcp flag value; the default is off.
+func parseMCPMode(mode string) (bool, error) {
+	switch mode {
+	case "", "off":
+		return false, nil
+	case "on":
+		return true, nil
+	default:
+		return false, fmt.Errorf("--mcp must be \"off\" or \"on\" (got %q)", mode)
+	}
+}
+
 func main() {
 	os.Exit(run(os.Args[1:]))
 }
@@ -74,8 +87,23 @@ func run(args []string) int {
 	addr := fs.String("addr", "127.0.0.1:8080", "loopback listen address")
 	devUnauthenticated := fs.Bool("dev-unauthenticated", false,
 		"serve the unauthenticated development entry point (required; the server is disabled without it)")
+	mcpMode := fs.String("mcp", "off", "MCP gateway mode: off|on (default off)")
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	mcpEnabled, err := parseMCPMode(*mcpMode)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "refusing to serve: %v\n", err)
+		return 2
+	}
+	if mcpEnabled {
+		module, err := mcp.New(mcp.Config{Enabled: true})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "refusing to serve: mcp module: %v\n", err)
+			return 2
+		}
+		defer func() { _ = module.Close() }()
+		fmt.Fprintln(os.Stderr, "MCP gateway: enabled (no targets configured on this entry point)")
 	}
 	if !*devUnauthenticated {
 		fmt.Fprintln(os.Stderr, "refusing to serve: this development entry point is disabled by default; pass --dev-unauthenticated")

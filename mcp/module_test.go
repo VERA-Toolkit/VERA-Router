@@ -122,6 +122,26 @@ func TestModuleDisabledByDefaultAndClosed(t *testing.T) {
 	if call.Status != contracts.MCPStatusRefused || call.ErrorCode != contracts.MCPErrorModuleDisabled {
 		t.Fatalf("disabled call = %+v, want refused/module_disabled", call)
 	}
+	invalidDisc, err := mod.Discover(context.Background(), contracts.MCPDiscoveryRequest{ServerID: " ", Version: "v1"})
+	if err != nil {
+		t.Fatalf("disabled invalid discover error: %v", err)
+	}
+	if invalidDisc.Status != contracts.MCPStatusRefused || invalidDisc.ErrorCode != contracts.MCPErrorInvalidRequest {
+		t.Fatalf("disabled invalid discover = %+v, want refused/invalid_request", invalidDisc)
+	}
+	if err := invalidDisc.Validate(); err != nil {
+		t.Fatalf("disabled invalid discover response invalid: %v", err)
+	}
+	invalidCall, err := mod.Call(context.Background(), contracts.MCPCallRequest{ServerID: "s", Version: "v1", ToolName: "bad tool"})
+	if err != nil {
+		t.Fatalf("disabled invalid call error: %v", err)
+	}
+	if invalidCall.Status != contracts.MCPStatusRefused || invalidCall.ErrorCode != contracts.MCPErrorInvalidRequest {
+		t.Fatalf("disabled invalid call = %+v, want refused/invalid_request", invalidCall)
+	}
+	if err := invalidCall.Validate(); err != nil {
+		t.Fatalf("disabled invalid call response invalid: %v", err)
+	}
 	if err := mod.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
@@ -286,6 +306,26 @@ func TestStdioDiscoverAndCallRefusals(t *testing.T) {
 	if got := mustDiscover(context.Background(), t, tooManyPages); got.Status != contracts.MCPStatusRefused || got.ErrorCode != contracts.MCPErrorTooManyPages {
 		t.Fatalf("too many pages discover = %+v", got)
 	}
+	tooManyTools := newStdioModule(t, "too_many_tools")
+	if got := mustDiscover(context.Background(), t, tooManyTools); got.Status != contracts.MCPStatusRefused || got.ErrorCode != contracts.MCPErrorTooManyTools {
+		t.Fatalf("too many tools discover = %+v", got)
+	}
+	duplicateTool := newStdioModule(t, "duplicate_tool_name")
+	if got := mustDiscover(context.Background(), t, duplicateTool); got.Status != contracts.MCPStatusRefused || got.ErrorCode != contracts.MCPErrorProtocolError {
+		t.Fatalf("duplicate tool discover = %+v", got)
+	}
+	repeatedCursor := newStdioModule(t, "repeated_cursor")
+	if got := mustDiscover(context.Background(), t, repeatedCursor); got.Status != contracts.MCPStatusRefused || got.ErrorCode != contracts.MCPErrorProtocolError {
+		t.Fatalf("repeated cursor discover = %+v", got)
+	}
+	invalidDescriptor := newStdioModule(t, "invalid_descriptor")
+	if got := mustDiscover(context.Background(), t, invalidDescriptor); got.Status != contracts.MCPStatusRefused || got.ErrorCode != contracts.MCPErrorProtocolError {
+		t.Fatalf("invalid descriptor discover = %+v", got)
+	}
+	instructionsLarge := newStdioModule(t, "instructions_too_large")
+	if got := mustDiscover(context.Background(), t, instructionsLarge); got.Status != contracts.MCPStatusRefused || got.ErrorCode != contracts.MCPErrorResponseTooLarge {
+		t.Fatalf("instructions too large discover = %+v", got)
+	}
 
 	badDiscover := newStdioModule(t, "bad_discover_json")
 	if got := mustDiscover(context.Background(), t, badDiscover); got.Status != contracts.MCPStatusRefused || got.ErrorCode != contracts.MCPErrorProtocolError {
@@ -326,5 +366,31 @@ func TestStdioDiscoverAndCallRefusals(t *testing.T) {
 	}
 	if got := callStdio(context.Background(), t, unavailable, "echo", nil, 0); got.Status != contracts.MCPStatusRefused || got.ErrorCode != contracts.MCPErrorServerUnavailable {
 		t.Fatalf("unavailable call = %+v", got)
+	}
+}
+
+func TestStdioPerCallTimeoutOverride(t *testing.T) {
+	mod := newStdioModule(t, "")
+	within := callStdio(context.Background(), t, mod, "slow", nil, 5000)
+	if within.Status != contracts.MCPStatusOK {
+		t.Fatalf("slow call with 5s override = %+v, want ok", within)
+	}
+	timedOut := callStdio(context.Background(), t, mod, "slow", nil, 1000)
+	if timedOut.Status != contracts.MCPStatusUnknown || timedOut.ErrorCode != contracts.MCPErrorTimeout {
+		t.Fatalf("slow call with 1s timeout = %+v, want unknown/timeout", timedOut)
+	}
+}
+
+func TestEncodeRequestTooLargeMapsToInvalidRequest(t *testing.T) {
+	params := json.RawMessage(`{"x":"` + strings.Repeat("a", contracts.MCPMaxMessageBytes+1) + `"}`)
+	_, err := encodeRPCRequest("id-1", "tools/call", params)
+	if !errors.Is(err, errRequestTooLarge) {
+		t.Fatalf("encode large request error = %v, want errRequestTooLarge", err)
+	}
+	for _, isCall := range []bool{true, false} {
+		status, code := outcomeFor(err, isCall)
+		if status != contracts.MCPStatusRefused || code != contracts.MCPErrorInvalidRequest {
+			t.Fatalf("outcomeFor(errRequestTooLarge, %v) = %v/%v, want refused/invalid_request", isCall, status, code)
+		}
 	}
 }

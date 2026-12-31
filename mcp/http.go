@@ -35,7 +35,7 @@ func newHTTPClient(target resolvedTarget, secrets SecretResolver, roots *x509.Ce
 			return nil, fmt.Errorf("%w: declared bearer credential ref not resolved", errCredentialMissing)
 		}
 		token = value
-	} else if !(allowLoopbackPlaintext && isLoopbackHost(target.endpoint.Hostname())) {
+	} else if !(allowLoopbackPlaintext && target.endpoint.Scheme == "http" && isLoopbackHost(target.endpoint.Hostname())) {
 		return nil, fmt.Errorf("%w: bearer credential ref is required", errCredentialMissing)
 	}
 	tlsConfig := &tls.Config{

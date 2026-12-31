@@ -1,3 +1,5 @@
+github.com/VERA-Toolkit/VERA-Core v0.0.0-20261231223731-c287cd7cbf6e h1:EqkJGbI2rzeiTge1OZZlEZtU+8O8nzgk5DDbvmzVRC0=
+github.com/VERA-Toolkit/VERA-Core v0.0.0-20261231223731-c287cd7cbf6e/go.mod h1:okRHOoscikFOTXAbgahpQOSnxHJAYkiET8EFkCbDmi0=
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
 github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=

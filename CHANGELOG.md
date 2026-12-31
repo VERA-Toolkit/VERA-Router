@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Add the `mcp` gateway module (disabled by default via `mcp.Config.Enabled`):
+  pinned protocol revision `2026-07-28` over stdio child processes and
+  Streamable HTTP/TLS, `server/discover` + paged `tools/list` + `tools/call`,
+  bounded message/limit defaults, caller-side approved-origin routing
+  constraints, router-side credential injection (empty inherited stdio env +
+  declared credential mappings; static HTTP bearer + TLS), strict refusal and
+  `unknown` outcome mapping with no automatic retry, and the neutral
+  `contracts.MCPGateway` contract from VERA-Core. Existing router surfaces are
+  unchanged when the module is disabled.
 - Classify provider transport failures separately from provider-reported
   errors: `deepseek.ErrStreamRead` (SSE response-body read failure, underlying
   reader cause preserved for `errors.Is`) and `ErrProviderTransport` (pre-header

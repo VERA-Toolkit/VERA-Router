@@ -43,6 +43,7 @@ VERA_ROUTER_PG_DSN='postgres://user@127.0.0.1:PORT/vera_router?sslmode=disable' 
 | 开发模型链 | 固定本机配置下直连供方的最小链（`internal/modelchain`），配置不全时 dispatch 前拒绝 |
 | 开发 stub | `POST /dev/synthetic/chat` 返回明确标注的合成响应，证明 codec/wiring 能对上 |
 | 持久化 | PostgreSQL（pgx v5）为主；无 DSN 时 SQLite bootstrap |
+| MCP gateway (default off) | `mcp` package: protocol revision `2026-07-28` over stdio child processes and Streamable HTTP/TLS; tools surface only; neutral contracts; disabled unless `Config.Enabled` is set |
 
 ## Stream failure classification
 
@@ -65,6 +66,17 @@ VERA_ROUTER_PG_DSN='postgres://user@127.0.0.1:PORT/vera_router?sslmode=disable' 
 - **版本/兼容与升级**：旧 Agent（v1 严格解码器）继续走无头/`1` 的 v1 默认 disabled 路径；新 Agent 必须发送 `X-VERA-Projection-Version: 2` 并接受 `version:2` 信封及上述新增字段/事件，旧 Agent 不应直接消费 v2。Router 与 Agent 的新协议 pin 应在**同一批**升级并一起验证（先部署支持 v2 的 Router 不会改变旧 Agent 默认路径；新 Agent 依赖同批 Router 提供 v2；不允许只升一侧却宣称新能力生效）。
 - **分层闸门**：Router 校验显式 thinking/effort 合法面、disabled 下拒绝任何 reasoning_content 键存在（含空串）并保留响应存在位；enabled+tools 历史中缺失/空串/非本 run 供方来源 reasoning 的完整性/来源闸门最终在 Agent 本地（Agent 映射为 `reasoning_state` present/absent/disabled/legacy 后持久化并校验），Router 不替代该来源校验。
 
+## MCP gateway module (`mcp`, disabled by default)
+
+`mcp.Module` implements `contracts.MCPGateway` from VERA-Core. It is the single MCP gateway for the router side and is disabled unless `mcp.Config.Enabled` is true; a disabled module refuses every request with `refused/module_disabled` and the existing router surfaces are unchanged.
+
+- **Protocol**: pinned revision `2026-07-28` (modern per-request `_meta` metadata; no legacy `initialize` handshake). `Discover` calls `server/discover` (must advertise the pinned version and the `tools` capability) then paginates `tools/list` (opaque `nextCursor`); `Call` sends `tools/call` with `_meta`, returns the raw tool result plus `isError`, and refuses `input_required` results as `unsupported_capability`. HTTP POSTs carry `MCP-Protocol-Version: 2026-07-28`, `Accept: application/json, text/event-stream` and a static bearer `Authorization` header.
+- **Transports**: stdio child process with an empty inherited environment plus a fixed minimal system whitelist and only the declared credential environment mappings (`<env-name> -> credential_ref`); missing declared credentials refuse before spawn. Streamable HTTP requires `https` (loopback plaintext only with the explicit `AllowLoopbackPlaintext` development opt-in), verifies TLS against system roots or injected `TLSRootCAs`, and refuses redirects (`CheckRedirect` disabled).
+- **Routing constraints**: HTTP targets are eligible only when the endpoint's exact canonical origin is present in `MCPRoutingConstraints.ApprovedOrigins`; otherwise the request is refused with `endpoint_not_approved` before any network exchange.
+- **Credentials**: only non-secret credential references live in configuration; the `SecretResolver` value is injected on the router side and never appears in responses, results, errors or logs.
+- **Frozen limits/defaults** (contracts, pinned by tests): message/frame/body 4 MiB, tools 1024, pages 64, tool name 128 bytes, description 16 KiB, schema 256 KiB, instructions 64 KiB, concurrent calls 8, call timeout 1000..120000 ms default 30000 ms, bounded strict JSON-RPC parsing, no automatic retry (timeout/disconnect/unconfirmable results return `unknown`).
+- **Residual risks / non-goals**: network-level egress enforcement, proxy overrides and redirect/OS isolation are out of scope (caller constraints + TLS verification only); a stdio server's own outbound network is not isolated by the router; non-`tools` capabilities (resources/prompts/sampling/elicitation/roots/logging/subscriptions/completions) and OAuth 2.1 are refused or not exposed; real third-party MCP servers are out of scope.
+
 ## Limits and non-goals
 
 - **Deliberately partial, non-security slice**：不存 subject/scope，不算 keyed request fingerprint，不做所有权/存在性裁剪；P1 回执只证明「Router durable 地准入了一次逻辑调用」，不是「供方已执行」或成本事实。
@@ -78,6 +90,7 @@ VERA_ROUTER_PG_DSN='postgres://user@127.0.0.1:PORT/vera_router?sslmode=disable' 
 cmd/
   vera-router-dev/      # 开发 HTTP 入口（loopback、显式 dev 开关）
   vera-router-maintain/ # schema 迁移/检查
+mcp/                    # MCP gateway module (protocol 2026-07-28, default off)
 internal/
   admission/            # 受管调用 start/lookup 与 store seam
   deepseek/             # Chat Completions 编解码

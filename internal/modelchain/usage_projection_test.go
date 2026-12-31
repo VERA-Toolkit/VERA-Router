@@ -372,6 +372,69 @@ func TestV2ReasoningContentPresenceEmptyVsAbsent(t *testing.T) {
 	}
 }
 
+func TestUsageVendorCompletionDetailsSettlesCompletedStream(t *testing.T) {
+	cases := []struct {
+		name       string
+		details    map[string]any
+		wantSafety *int64
+	}{
+		{name: "safety zero", details: map[string]any{"reasoning_tokens": 0, "safety_tokens": 0}, wantSafety: int64Value(0)},
+		{name: "safety positive", details: map[string]any{"reasoning_tokens": 4, "safety_tokens": 6}, wantSafety: int64Value(6)},
+		{name: "unknown vendor detail", details: map[string]any{"reasoning_tokens": 4, "safety_tokens": 0, "future_detail_tokens": 9}, wantSafety: int64Value(0)},
+		{name: "unknown detail only", details: map[string]any{"future_detail_tokens": 2}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			content := modelchainChunk(t, map[string]any{"role": "assistant", "content": "ok"}, nil, nil)
+			final := modelchainChunk(t, map[string]any{}, deepseek.FinishReasonStop, map[string]any{
+				"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15,
+				"completion_tokens_details": tc.details,
+			})
+			svc, store, _ := newHTTPServiceHarness(t, testConfig(), sseHandler(content+final+"data: [DONE]\n\n"))
+			req := testStartRequest(t, testCall(t), validRequestBytes(t))
+			store.put(req)
+			d, err := svc.Begin(WithProjectionVersion(context.Background(), ProjectionVersionV2), req)
+			if err != nil {
+				t.Fatalf("Begin: %v", err)
+			}
+			events := collect(t, d)
+			terminal := lastEvent(t, events)
+			if terminal.Type != EventCallCompleted {
+				t.Fatalf("terminal = (%q,%q,%+v); want completed", terminal.Type, terminal.Code, terminal.Diagnostics)
+			}
+			if len(terminal.Diagnostics) != 0 {
+				t.Fatalf("diagnostics = %+v; vendor usage details must not be unsupported", terminal.Diagnostics)
+			}
+			if terminal.Usage == nil || terminal.Usage.CompletionTokensDetails == nil {
+				t.Fatal("completed stream lost usage completion_tokens_details")
+			}
+			if tc.wantSafety == nil {
+				if terminal.Usage.CompletionTokensDetails.SafetyTokens != nil {
+					t.Fatalf("safety_tokens = %d; want absent", *terminal.Usage.CompletionTokensDetails.SafetyTokens)
+				}
+			} else if terminal.Usage.CompletionTokensDetails.SafetyTokens == nil ||
+				*terminal.Usage.CompletionTokensDetails.SafetyTokens != *tc.wantSafety {
+				t.Fatalf("safety_tokens = %v; want %d", terminal.Usage.CompletionTokensDetails.SafetyTokens, *tc.wantSafety)
+			}
+			if terminal.Usage.CompletionTokens == nil || *terminal.Usage.CompletionTokens != 5 {
+				t.Fatalf("completion_tokens = %v; want 5", terminal.Usage.CompletionTokens)
+			}
+			if terminal.Usage.TotalTokens == nil || *terminal.Usage.TotalTokens != 15 {
+				t.Fatalf("total_tokens = %v; want 15", terminal.Usage.TotalTokens)
+			}
+			if terminal.Estimate == nil || terminal.Estimate.TotalMicroUSD != 15 {
+				t.Fatalf("estimate = %+v; want settled 15 micro-USD", terminal.Estimate)
+			}
+			wire := marshalEvents(t, events)
+			if strings.Contains(wire, "future_detail_tokens") {
+				t.Fatalf("unknown vendor usage detail leaked onto the wire: %s", wire)
+			}
+		})
+	}
+}
+
+func int64Value(v int64) *int64 { return &v }
+
 func TestServerToolStreamFieldsFailClosedWithDiagnostics(t *testing.T) {
 	chunk := modelchainChunk(t, map[string]any{
 		"role":    "assistant",

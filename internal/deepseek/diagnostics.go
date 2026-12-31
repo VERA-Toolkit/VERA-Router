@@ -143,6 +143,25 @@ func isDiagnosticIdentifier(key string) bool {
 	return true
 }
 
+// walkOpenObject is walkKnownObject for the usage token-breakdown objects.
+// Known keys keep their presence-bearing decoding, while unknown vendor
+// breakdown keys (for example a new detail token counter) are tolerated and
+// never reported as unsupported response fields. Top-level usage keys remain
+// strict so provider server-tool usage cannot slip through.
+func walkOpenObject(raw json.RawMessage, path string, fields map[string]fieldWalker, c *diagnosticCollector) {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return
+	}
+	for key, value := range obj {
+		walk, known := fields[key]
+		if !known || walk == nil {
+			continue
+		}
+		walk(value, diagnosticChildPath(path, key), c)
+	}
+}
+
 func walkKnownArray(raw json.RawMessage, path string, elem fieldWalker, c *diagnosticCollector) {
 	var items []json.RawMessage
 	if err := json.Unmarshal(raw, &items); err != nil {
@@ -194,11 +213,11 @@ func walkUsage(raw json.RawMessage, path string, c *diagnosticCollector) {
 }
 
 func walkPromptDetails(raw json.RawMessage, path string, c *diagnosticCollector) {
-	walkKnownObject(raw, path, promptDetailsSchema, c)
+	walkOpenObject(raw, path, promptDetailsSchema, c)
 }
 
 func walkCompletionDetails(raw json.RawMessage, path string, c *diagnosticCollector) {
-	walkKnownObject(raw, path, completionDetailsSchema, c)
+	walkOpenObject(raw, path, completionDetailsSchema, c)
 }
 
 var functionSchema = map[string]fieldWalker{
@@ -236,6 +255,7 @@ var promptDetailsSchema = map[string]fieldWalker{
 
 var completionDetailsSchema = map[string]fieldWalker{
 	"reasoning_tokens": nil,
+	"safety_tokens":    nil,
 }
 
 var usageSchema = map[string]fieldWalker{

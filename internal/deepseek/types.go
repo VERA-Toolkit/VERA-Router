@@ -173,8 +173,12 @@ type PromptTokensDetails struct {
 }
 
 // CompletionTokensDetails reports the provider's completion token breakdown.
+// SafetyTokens is an optional vendor-reported breakdown; like every other
+// count, a nil pointer means the provider did not report it and is never
+// added to CompletionTokens or TotalTokens.
 type CompletionTokensDetails struct {
 	ReasoningTokens *int64 `json:"reasoning_tokens,omitempty"`
+	SafetyTokens    *int64 `json:"safety_tokens,omitempty"`
 }
 
 // ErrorObject is the provider error envelope body.

@@ -241,6 +241,81 @@ func TestStreamUsageCarriesBreakdownPresence(t *testing.T) {
 	int64Pointer(t, u.PromptCacheMissTokens, 100)
 }
 
+func TestUsageVendorCompletionDetailsTolerated(t *testing.T) {
+	cases := []struct {
+		name       string
+		details    string
+		wantSafety *int64
+	}{
+		{name: "explicit zero", details: `{"reasoning_tokens":0,"safety_tokens":0}`, wantSafety: int64Value(0)},
+		{name: "positive", details: `{"reasoning_tokens":4,"safety_tokens":7}`, wantSafety: int64Value(7)},
+		{name: "unknown vendor key", details: `{"reasoning_tokens":4,"safety_tokens":0,"future_detail_tokens":9}`, wantSafety: int64Value(0)},
+		{name: "unknown key without safety", details: `{"future_detail_tokens":3}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := DecodeResponse([]byte(responseWithUsage(`{
+				"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120,
+				"completion_tokens_details": ` + tc.details + `
+			}`)))
+			if err != nil {
+				t.Fatalf("DecodeResponse = %v; vendor usage detail fields must not fail decoding", err)
+			}
+			if len(resp.Diagnostics) != 0 {
+				t.Fatalf("diagnostics = %+v; vendor usage detail fields must not be unsupported response fields", resp.Diagnostics)
+			}
+			u := resp.Usage
+			int64Pointer(t, u.PromptTokens, 100)
+			int64Pointer(t, u.CompletionTokens, 20)
+			int64Pointer(t, u.TotalTokens, 120)
+			if u.CompletionTokensDetails == nil {
+				t.Fatal("completion_tokens_details was dropped")
+			}
+			if u.CompletionTokensDetails.SafetyTokens == nil {
+				if tc.wantSafety != nil {
+					t.Fatalf("safety_tokens = nil; want %d", *tc.wantSafety)
+				}
+			} else if tc.wantSafety == nil || *u.CompletionTokensDetails.SafetyTokens != *tc.wantSafety {
+				t.Fatalf("safety_tokens = %d; want %v", *u.CompletionTokensDetails.SafetyTokens, tc.wantSafety)
+			}
+			shape := marshalUsage(t, u)
+			if tc.wantSafety == nil && strings.Contains(string(shape["completion_tokens_details"]), `"safety_tokens"`) {
+				t.Fatalf("absent safety_tokens was fabricated: %s", shape["completion_tokens_details"])
+			}
+		})
+	}
+}
+
+func TestUsagePromptDetailsTolerateUnknownVendorKeys(t *testing.T) {
+	resp, err := DecodeResponse([]byte(responseWithUsage(`{
+		"prompt_tokens": 10, "prompt_tokens_details": {"cached_tokens": 3, "future_cache_detail": 2}
+	}`)))
+	if err != nil {
+		t.Fatalf("DecodeResponse = %v", err)
+	}
+	if len(resp.Diagnostics) != 0 {
+		t.Fatalf("diagnostics = %+v; prompt detail vendor keys must be tolerated", resp.Diagnostics)
+	}
+	int64Pointer(t, resp.Usage.PromptTokensDetails.CachedTokens, 3)
+}
+
+func TestUsageUnknownTopLevelKeyStillDiagnosed(t *testing.T) {
+	resp, err := DecodeResponse([]byte(responseWithUsage(`{
+		"prompt_tokens": 10,
+		"completion_tokens_details": {"safety_tokens": 0, "future_detail_tokens": 1},
+		"server_tool_use": {"tool_search": 1}
+	}`)))
+	if err != nil {
+		t.Fatalf("DecodeResponse = %v", err)
+	}
+	if len(resp.Diagnostics) != 1 {
+		t.Fatalf("diagnostics = %+v; want only the top-level unknown usage key", resp.Diagnostics)
+	}
+	diagnosticAt(t, resp.Diagnostics, "$.usage.server_tool_use")
+}
+
+func int64Value(v int64) *int64 { return &v }
+
 func TestStreamUsageEmptyObjectStaysEmpty(t *testing.T) {
 	body := sse(
 		`{"id":"c1","object":"chat.completion.chunk","created":1,"model":"deepseek-flash","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}`,

@@ -204,49 +204,91 @@ func (m *Module) Discover(ctx context.Context, req contracts.MCPDiscoveryRequest
 	if m.closed.Load() {
 		return contracts.MCPDiscoveryResponse{}, ErrModuleClosed
 	}
-	if err := req.Validate(); err != nil {
-		return refusalDiscovery(resp, contracts.MCPErrorInvalidRequest), nil
-	}
-	if !m.enabled {
-		return refusalDiscovery(resp, contracts.MCPErrorModuleDisabled), nil
-	}
-	target, ok := m.targets[targetKey(req.ServerID, req.Version)]
+	target, refusal, ok := m.precheckDiscovery(req, resp)
 	if !ok {
-		return refusalDiscovery(resp, contracts.MCPErrorServerUnknown), nil
+		return refusal, nil
 	}
 	discCtx, cancel := context.WithTimeout(ctx, contracts.MCPDefaultCallTimeout())
 	defer cancel()
-	select {
-	case m.sem <- struct{}{}:
-		defer func() { <-m.sem }()
-	case <-discCtx.Done():
-		status, code := outcomeFor(discCtx.Err(), false)
-		return refusalDiscoveryStatus(resp, status, code), nil
+	release, refusal, ok := m.acquireDiscoverySlot(discCtx, resp)
+	if !ok {
+		return refusal, nil
 	}
+	defer release()
 	client, status, code := m.openClient(discCtx, target, req.Constraints)
 	if client == nil {
 		return refusalDiscoveryStatus(resp, status, code), nil
 	}
 	defer client.close()
-
-	params, err := discoverParams()
-	if err != nil {
+	refusal, ok = fillDiscoverServer(discCtx, client, &resp)
+	if !ok {
+		return refusal, nil
+	}
+	tools, refusal, ok := listDiscoveredTools(discCtx, client, resp)
+	if !ok {
+		return refusal, nil
+	}
+	resp.Status = contracts.MCPStatusOK
+	resp.Tools = tools
+	if err := resp.Validate(); err != nil {
 		return refusalDiscovery(resp, contracts.MCPErrorProtocolError), nil
 	}
-	raw, rpcErr, err := client.call(discCtx, "server/discover", params)
-	if status, code, ok := mapRPCFailure(discCtx, err, rpcErr, false); !ok {
-		return refusalDiscoveryStatus(resp, status, code), nil
+	return resp, nil
+}
+
+// precheckDiscovery validates the request and resolves the pinned target
+// before any network work.
+func (m *Module) precheckDiscovery(req contracts.MCPDiscoveryRequest, resp contracts.MCPDiscoveryResponse) (resolvedTarget, contracts.MCPDiscoveryResponse, bool) {
+	if err := req.Validate(); err != nil {
+		return resolvedTarget{}, refusalDiscovery(resp, contracts.MCPErrorInvalidRequest), false
+	}
+	if !m.enabled {
+		return resolvedTarget{}, refusalDiscovery(resp, contracts.MCPErrorModuleDisabled), false
+	}
+	target, ok := m.targets[targetKey(req.ServerID, req.Version)]
+	if !ok {
+		return resolvedTarget{}, refusalDiscovery(resp, contracts.MCPErrorServerUnknown), false
+	}
+	return target, contracts.MCPDiscoveryResponse{}, true
+}
+
+// acquireDiscoverySlot takes one discovery concurrency slot, returning its
+// release function on success.
+func (m *Module) acquireDiscoverySlot(ctx context.Context, resp contracts.MCPDiscoveryResponse) (func(), contracts.MCPDiscoveryResponse, bool) {
+	select {
+	case m.sem <- struct{}{}:
+		return func() { <-m.sem }, contracts.MCPDiscoveryResponse{}, true
+	case <-ctx.Done():
+		status, code := outcomeFor(ctx.Err(), false)
+		return nil, refusalDiscoveryStatus(resp, status, code), false
+	}
+}
+
+// fillDiscoverServer runs server/discover and fills the response metadata.
+func fillDiscoverServer(ctx context.Context, client rpcClient, resp *contracts.MCPDiscoveryResponse) (contracts.MCPDiscoveryResponse, bool) {
+	params, err := discoverParams()
+	if err != nil {
+		return refusalDiscovery(*resp, contracts.MCPErrorProtocolError), false
+	}
+	raw, rpcErr, err := client.call(ctx, "server/discover", params)
+	if status, code, ok := mapRPCFailure(ctx, err, rpcErr, false); !ok {
+		return refusalDiscoveryStatus(*resp, status, code), false
 	}
 	info, err := validateDiscoverResult(raw)
 	if err != nil {
 		status, code := outcomeFor(err, false)
-		return refusalDiscoveryStatus(resp, status, code), nil
+		return refusalDiscoveryStatus(*resp, status, code), false
 	}
 	resp.ProtocolVersion = contracts.MCPProtocolVersion
 	resp.ServerName = info.Name
 	resp.ServerVersion = info.Version
 	resp.Instructions = trimControlInstructions(raw)
+	return contracts.MCPDiscoveryResponse{}, true
+}
 
+// listDiscoveredTools paginates tools/list with bounded pages, tools and
+// repeated-cursor checks.
+func listDiscoveredTools(ctx context.Context, client rpcClient, resp contracts.MCPDiscoveryResponse) ([]contracts.MCPToolDescriptor, contracts.MCPDiscoveryResponse, bool) {
 	tools := make([]contracts.MCPToolDescriptor, 0)
 	seenNames := make(map[string]struct{})
 	seenCursors := make(map[string]struct{})
@@ -255,46 +297,41 @@ func (m *Module) Discover(ctx context.Context, req contracts.MCPDiscoveryRequest
 	for {
 		pageCount++
 		if pageCount > contracts.MCPMaxListPages {
-			return refusalDiscovery(resp, contracts.MCPErrorTooManyPages), nil
+			return nil, refusalDiscovery(resp, contracts.MCPErrorTooManyPages), false
 		}
 		listParamsRaw, err := listParams(cursor)
 		if err != nil {
-			return refusalDiscovery(resp, contracts.MCPErrorProtocolError), nil
+			return nil, refusalDiscovery(resp, contracts.MCPErrorProtocolError), false
 		}
-		pageRaw, rpcErr, err := client.call(discCtx, "tools/list", listParamsRaw)
-		if status, code, ok := mapRPCFailure(discCtx, err, rpcErr, false); !ok {
-			return refusalDiscoveryStatus(resp, status, code), nil
+		pageRaw, rpcErr, err := client.call(ctx, "tools/list", listParamsRaw)
+		if status, code, ok := mapRPCFailure(ctx, err, rpcErr, false); !ok {
+			return nil, refusalDiscoveryStatus(resp, status, code), false
 		}
 		pageTools, nextCursor, err := parseToolsListPage(pageRaw)
 		if err != nil {
 			status, code := outcomeFor(err, false)
-			return refusalDiscoveryStatus(resp, status, code), nil
+			return nil, refusalDiscoveryStatus(resp, status, code), false
 		}
 		for _, tool := range pageTools {
 			if _, exists := seenNames[tool.Name]; exists {
-				return refusalDiscovery(resp, contracts.MCPErrorProtocolError), nil
+				return nil, refusalDiscovery(resp, contracts.MCPErrorProtocolError), false
 			}
 			seenNames[tool.Name] = struct{}{}
 			tools = append(tools, tool)
 			if len(tools) > contracts.MCPMaxTools {
-				return refusalDiscovery(resp, contracts.MCPErrorTooManyTools), nil
+				return nil, refusalDiscovery(resp, contracts.MCPErrorTooManyTools), false
 			}
 		}
 		if nextCursor == "" {
 			break
 		}
 		if _, repeated := seenCursors[nextCursor]; repeated {
-			return refusalDiscovery(resp, contracts.MCPErrorProtocolError), nil
+			return nil, refusalDiscovery(resp, contracts.MCPErrorProtocolError), false
 		}
 		seenCursors[nextCursor] = struct{}{}
 		cursor = nextCursor
 	}
-	resp.Status = contracts.MCPStatusOK
-	resp.Tools = tools
-	if err := resp.Validate(); err != nil {
-		return refusalDiscovery(resp, contracts.MCPErrorProtocolError), nil
-	}
-	return resp, nil
+	return tools, contracts.MCPDiscoveryResponse{}, true
 }
 
 func trimControlInstructions(raw json.RawMessage) string {

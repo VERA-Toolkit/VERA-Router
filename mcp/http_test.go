@@ -16,6 +16,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -26,8 +27,22 @@ import (
 
 const httpTestSecretToken = "synthetic-http-bearer-EXAMPLE"
 
+// nonLoopbackOptInEnv opts in to tests that bind a non-loopback IPv4 address.
+// Such binds are visible to the OS firewall (Windows Defender Firewall may
+// prompt for the ephemeral test binary), so they are skipped by plain
+// `go test ./...` and enabled explicitly by the local gate.
+const nonLoopbackOptInEnv = "VERA_MCP_NONLOOPBACK"
+
+func skipNonLoopbackUnlessOptIn(t *testing.T) {
+	t.Helper()
+	if os.Getenv(nonLoopbackOptInEnv) != "1" {
+		t.Skip("set VERA_MCP_NONLOOPBACK=1 to run non-loopback HTTP/TLS tests (binds non-loopback IPv4; OS firewall may prompt)")
+	}
+}
+
 func nonLoopbackIPv4s(t *testing.T) []string {
 	t.Helper()
+	skipNonLoopbackUnlessOptIn(t)
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		t.Fatalf("list interfaces: %v", err)

@@ -3,6 +3,12 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 export GOTOOLCHAIN=local
 export GOWORK=off
+# Non-loopback MCP HTTP/TLS tests bind a non-loopback IPv4 address, which can
+# trigger an OS firewall prompt (for example Windows Defender Firewall for
+# mcp.test.exe). They are opt-in for plain `go test ./...`; the local gate
+# opts in explicitly to keep that coverage. Never authorize the test binary
+# through the OS firewall.
+export VERA_MCP_NONLOOPBACK=1
 # Resolve the approved Go SDK the same way scripts/check-go-modules.sh and
 # scripts/dev/tools.py do, so a bare `bash scripts/check.sh` does not depend on
 # the caller's PATH (batch m342 retro R22; #359).

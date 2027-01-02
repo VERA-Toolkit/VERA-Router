@@ -271,10 +271,10 @@ func fillDiscoverServer(ctx context.Context, client rpcClient, resp *contracts.M
 		return refusalDiscovery(*resp, contracts.MCPErrorProtocolError), false
 	}
 	raw, rpcErr, err := client.call(ctx, "server/discover", params)
-	if status, code, ok := mapRPCFailure(ctx, err, rpcErr, false); !ok {
+	if status, code, ok := classifyRPCFailure(ctx, err, rpcErr, false); !ok {
 		return refusalDiscoveryStatus(*resp, status, code), false
 	}
-	info, err := validateDiscoverResult(raw)
+	info, instructions, err := validateDiscoverResult(raw)
 	if err != nil {
 		status, code := outcomeFor(err, false)
 		return refusalDiscoveryStatus(*resp, status, code), false
@@ -282,7 +282,7 @@ func fillDiscoverServer(ctx context.Context, client rpcClient, resp *contracts.M
 	resp.ProtocolVersion = contracts.MCPProtocolVersion
 	resp.ServerName = info.Name
 	resp.ServerVersion = info.Version
-	resp.Instructions = trimControlInstructions(raw)
+	resp.Instructions = instructions
 	return contracts.MCPDiscoveryResponse{}, true
 }
 
@@ -304,7 +304,7 @@ func listDiscoveredTools(ctx context.Context, client rpcClient, resp contracts.M
 			return nil, refusalDiscovery(resp, contracts.MCPErrorProtocolError), false
 		}
 		pageRaw, rpcErr, err := client.call(ctx, "tools/list", listParamsRaw)
-		if status, code, ok := mapRPCFailure(ctx, err, rpcErr, false); !ok {
+		if status, code, ok := classifyRPCFailure(ctx, err, rpcErr, false); !ok {
 			return nil, refusalDiscoveryStatus(resp, status, code), false
 		}
 		pageTools, nextCursor, err := parseToolsListPage(pageRaw)
@@ -332,17 +332,6 @@ func listDiscoveredTools(ctx context.Context, client rpcClient, resp contracts.M
 		cursor = nextCursor
 	}
 	return tools, contracts.MCPDiscoveryResponse{}, true
-}
-
-func trimControlInstructions(raw json.RawMessage) string {
-	var res discoveryResult
-	if err := json.Unmarshal(raw, &res); err != nil {
-		return ""
-	}
-	if len(res.Instructions) > contracts.MCPMaxInstructionsBytes {
-		return ""
-	}
-	return res.Instructions
 }
 
 // Call runs one tools/call on a pinned server release within the caller
@@ -387,7 +376,7 @@ func (m *Module) Call(ctx context.Context, req contracts.MCPCallRequest) (contra
 		return refusalCall(resp, contracts.MCPStatusRefused, contracts.MCPErrorProtocolError), nil
 	}
 	raw, rpcErr, err := client.call(callCtx, "tools/call", params)
-	if status, code, ok := mapRPCFailure(callCtx, err, rpcErr, true); !ok {
+	if status, code, ok := classifyRPCFailure(callCtx, err, rpcErr, true); !ok {
 		return refusalCall(resp, status, code), nil
 	}
 	isError, err := parseCallResult(raw)
@@ -461,73 +450,99 @@ func refusalCall(resp contracts.MCPCallResponse, status contracts.MCPStatus, cod
 	return resp
 }
 
-func mapRPCFailure(ctx context.Context, err error, rpcErr *rpcError, isCall bool) (contracts.MCPStatus, contracts.MCPErrorCode, bool) {
+// outcome is one (status, error code) classification pair of the MCP response
+// vocabulary.
+type outcome struct {
+	status contracts.MCPStatus
+	code   contracts.MCPErrorCode
+}
+
+// errorOutcome maps one sentinel error to the response outcome. discover is
+// the outcome for discovery attempts; call, when set, is the call-attempt
+// outcome (an empty call status means both attempts share discover).
+type errorOutcome struct {
+	sentinel error
+	discover outcome
+	call     outcome
+}
+
+// errorOutcomes is the closed error-to-outcome table, matched in order with
+// errors.Is. A call failure keeps an unknown status where the wire outcome is
+// uncertain (message too large, protocol error, disconnect); discovery reports
+// the same condition as a refusal because nothing was exposed yet. An
+// unclassified error falls back to fallbackOutcome.
+var errorOutcomes = []errorOutcome{
+	{context.Canceled, outcome{contracts.MCPStatusCancelled, contracts.MCPErrorCancelled}, outcome{}},
+	{context.DeadlineExceeded, outcome{contracts.MCPStatusUnknown, contracts.MCPErrorTimeout}, outcome{}},
+	{errCredentialMissing, outcome{contracts.MCPStatusRefused, contracts.MCPErrorCredentialMissing}, outcome{}},
+	{errTLSInvalid, outcome{contracts.MCPStatusRefused, contracts.MCPErrorTLSInvalid}, outcome{}},
+	{errAuthFailed, outcome{contracts.MCPStatusRefused, contracts.MCPErrorAuthFailed}, outcome{}},
+	{errUnsupportedVersion, outcome{contracts.MCPStatusRefused, contracts.MCPErrorUnsupportedProtocolVersion}, outcome{}},
+	{errUnsupportedCapability, outcome{contracts.MCPStatusRefused, contracts.MCPErrorUnsupportedCapability}, outcome{}},
+	{errTooManyPages, outcome{contracts.MCPStatusRefused, contracts.MCPErrorTooManyPages}, outcome{}},
+	{errTooManyTools, outcome{contracts.MCPStatusRefused, contracts.MCPErrorTooManyTools}, outcome{}},
+	{errRequestTooLarge, outcome{contracts.MCPStatusRefused, contracts.MCPErrorInvalidRequest}, outcome{}},
+	{errMessageTooLarge,
+		outcome{contracts.MCPStatusRefused, contracts.MCPErrorResponseTooLarge},
+		outcome{contracts.MCPStatusUnknown, contracts.MCPErrorResponseTooLarge}},
+	{errProtocol,
+		outcome{contracts.MCPStatusRefused, contracts.MCPErrorProtocolError},
+		outcome{contracts.MCPStatusUnknown, contracts.MCPErrorProtocolError}},
+	{errServerUnavailable, outcome{contracts.MCPStatusRefused, contracts.MCPErrorServerUnavailable}, outcome{}},
+	{errDisconnected,
+		outcome{contracts.MCPStatusRefused, contracts.MCPErrorServerUnavailable},
+		outcome{contracts.MCPStatusUnknown, contracts.MCPErrorDisconnected}},
+}
+
+// fallbackOutcome classifies an error outside the closed sentinel set.
+var fallbackOutcome = errorOutcome{
+	discover: outcome{contracts.MCPStatusRefused, contracts.MCPErrorProtocolError},
+	call:     outcome{contracts.MCPStatusUnknown, contracts.MCPErrorProtocolError},
+}
+
+// forAttempt returns the outcome for a discovery or call attempt.
+func (r errorOutcome) forAttempt(isCall bool) outcome {
+	if isCall && r.call.status != "" {
+		return r.call
+	}
+	return r.discover
+}
+
+// outcomeFor is the single error-to-outcome classifier of the router MCP
+// gateway: every sentinel error from the transports, frame decoders and
+// validators maps to exactly one (status, error code) pair per attempt kind.
+func outcomeFor(err error, isCall bool) (contracts.MCPStatus, contracts.MCPErrorCode) {
+	for _, row := range errorOutcomes {
+		if errors.Is(err, row.sentinel) {
+			settled := row.forAttempt(isCall)
+			return settled.status, settled.code
+		}
+	}
+	settled := fallbackOutcome.forAttempt(isCall)
+	return settled.status, settled.code
+}
+
+// classifyRPCFailure maps the result of one JSON-RPC attempt to its response
+// (status, error code) pair. ok is true only when the attempt produced no
+// failure at all. A JSON-RPC error response is a definitive refusal for every
+// method; an unsupported protocol version code is the only RPC error code with
+// its own classification. When an attempt failed while its context was
+// cancelled or expired, the context error is the classified cause.
+func classifyRPCFailure(ctx context.Context, err error, rpcErr *rpcError, isCall bool) (contracts.MCPStatus, contracts.MCPErrorCode, bool) {
 	if rpcErr != nil {
 		if rpcErr.Code == rpcUnsupportedProtocolVersionCode {
 			return contracts.MCPStatusRefused, contracts.MCPErrorUnsupportedProtocolVersion, false
 		}
-		if isCall {
-			// A JSON-RPC error response is a definitive refusal, never success.
-			return contracts.MCPStatusRefused, contracts.MCPErrorProtocolError, false
-		}
 		return contracts.MCPStatusRefused, contracts.MCPErrorProtocolError, false
 	}
-	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			status, code := outcomeFor(ctxErr, isCall)
-			return status, code, false
-		}
-		status, code := outcomeFor(err, isCall)
-		return status, code, false
+	if err == nil {
+		return "", "", true
 	}
-	return "", "", true
-}
-
-func outcomeFor(err error, isCall bool) (contracts.MCPStatus, contracts.MCPErrorCode) {
-	switch {
-	case errors.Is(err, context.Canceled):
-		return contracts.MCPStatusCancelled, contracts.MCPErrorCancelled
-	case errors.Is(err, context.DeadlineExceeded):
-		return contracts.MCPStatusUnknown, contracts.MCPErrorTimeout
-	case errors.Is(err, errCredentialMissing):
-		return contracts.MCPStatusRefused, contracts.MCPErrorCredentialMissing
-	case errors.Is(err, errTLSInvalid):
-		return contracts.MCPStatusRefused, contracts.MCPErrorTLSInvalid
-	case errors.Is(err, errAuthFailed):
-		return contracts.MCPStatusRefused, contracts.MCPErrorAuthFailed
-	case errors.Is(err, errUnsupportedVersion):
-		return contracts.MCPStatusRefused, contracts.MCPErrorUnsupportedProtocolVersion
-	case errors.Is(err, errUnsupportedCapability):
-		return contracts.MCPStatusRefused, contracts.MCPErrorUnsupportedCapability
-	case errors.Is(err, errTooManyPages):
-		return contracts.MCPStatusRefused, contracts.MCPErrorTooManyPages
-	case errors.Is(err, errTooManyTools):
-		return contracts.MCPStatusRefused, contracts.MCPErrorTooManyTools
-	case errors.Is(err, errRequestTooLarge):
-		return contracts.MCPStatusRefused, contracts.MCPErrorInvalidRequest
-	case errors.Is(err, errMessageTooLarge):
-		if isCall {
-			return contracts.MCPStatusUnknown, contracts.MCPErrorResponseTooLarge
-		}
-		return contracts.MCPStatusRefused, contracts.MCPErrorResponseTooLarge
-	case errors.Is(err, errProtocol):
-		if isCall {
-			return contracts.MCPStatusUnknown, contracts.MCPErrorProtocolError
-		}
-		return contracts.MCPStatusRefused, contracts.MCPErrorProtocolError
-	case errors.Is(err, errServerUnavailable):
-		return contracts.MCPStatusRefused, contracts.MCPErrorServerUnavailable
-	case errors.Is(err, errDisconnected):
-		if isCall {
-			return contracts.MCPStatusUnknown, contracts.MCPErrorDisconnected
-		}
-		return contracts.MCPStatusRefused, contracts.MCPErrorServerUnavailable
-	default:
-		if isCall {
-			return contracts.MCPStatusUnknown, contracts.MCPErrorProtocolError
-		}
-		return contracts.MCPStatusRefused, contracts.MCPErrorProtocolError
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		err = ctxErr
 	}
+	status, code := outcomeFor(err, isCall)
+	return status, code, false
 }
 
 // Close marks the module closed; later Discover/Call calls return

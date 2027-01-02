@@ -120,29 +120,33 @@ func (c *httpClient) close() error {
 	return nil
 }
 
+// tlsInvalidDetails lists the TLS/x509 verification failures that classify as
+// errTLSInvalid, in check order. detail is the bounded suffix attached to the
+// sentinel; no error text or certificate data from the peer is echoed.
+var tlsInvalidDetails = []struct {
+	matches func(error) bool
+	detail  string
+}{
+	{func(err error) bool { var target *tls.CertificateVerificationError; return errors.As(err, &target) }, "certificate verification"},
+	{func(err error) bool { var target x509.UnknownAuthorityError; return errors.As(err, &target) }, "unknown authority"},
+	{func(err error) bool { var target x509.HostnameError; return errors.As(err, &target) }, "hostname mismatch"},
+	{func(err error) bool { var target x509.CertificateInvalidError; return errors.As(err, &target) }, "certificate invalid"},
+	{func(err error) bool { var target tls.RecordHeaderError; return errors.As(err, &target) }, "record header"},
+}
+
+// classifyHTTPError maps one transport-level HTTP client failure to its
+// sentinel error before the shared outcome classification runs. A cancelled or
+// expired request context is the classified cause; TLS verification failures
+// are errTLSInvalid with a bounded detail; a dial failure is
+// errServerUnavailable; any other transport failure is errDisconnected.
 func classifyHTTPError(ctx context.Context, err error) error {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
 	}
-	var certVerifyErr *tls.CertificateVerificationError
-	if errors.As(err, &certVerifyErr) {
-		return fmt.Errorf("%w: certificate verification", errTLSInvalid)
-	}
-	var unknownAuthority x509.UnknownAuthorityError
-	if errors.As(err, &unknownAuthority) {
-		return fmt.Errorf("%w: unknown authority", errTLSInvalid)
-	}
-	var hostnameErr x509.HostnameError
-	if errors.As(err, &hostnameErr) {
-		return fmt.Errorf("%w: hostname mismatch", errTLSInvalid)
-	}
-	var certInvalid x509.CertificateInvalidError
-	if errors.As(err, &certInvalid) {
-		return fmt.Errorf("%w: certificate invalid", errTLSInvalid)
-	}
-	var recordErr tls.RecordHeaderError
-	if errors.As(err, &recordErr) {
-		return fmt.Errorf("%w: record header", errTLSInvalid)
+	for _, row := range tlsInvalidDetails {
+		if row.matches(err) {
+			return fmt.Errorf("%w: %s", errTLSInvalid, row.detail)
+		}
 	}
 	var opErr *net.OpError
 	if errors.As(err, &opErr) && opErr.Op == "dial" {
@@ -190,8 +194,8 @@ func parseSSE(body []byte, wantID string) (json.RawMessage, *rpcError, error) {
 			return nil, nil, false, errMessageTooLarge
 		}
 		var env rpcResponse
-		if err := json.Unmarshal([]byte(event), &env); err != nil {
-			return nil, nil, false, errProtocol
+		if err := decodeJSONObject([]byte(event), &env); err != nil {
+			return nil, nil, false, err
 		}
 		if len(env.ID) == 0 || string(env.ID) == "null" {
 			return nil, nil, false, nil

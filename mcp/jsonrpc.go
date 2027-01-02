@@ -7,8 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
-	"unicode/utf8"
 
 	"github.com/VERA-Toolkit/VERA-Core/contracts"
 )
@@ -107,13 +105,9 @@ func parseRPCResponse(raw []byte, wantID string) (json.RawMessage, *rpcError, er
 	if len(raw) > contracts.MCPMaxMessageBytes {
 		return nil, nil, errMessageTooLarge
 	}
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return nil, nil, errProtocol
-	}
 	var env rpcResponse
-	if err := json.Unmarshal(trimmed, &env); err != nil {
-		return nil, nil, errProtocol
+	if err := decodeJSONObject(raw, &env); err != nil {
+		return nil, nil, err
 	}
 	if env.JSONRPC != "2.0" || env.Method != "" {
 		return nil, nil, errProtocol
@@ -150,21 +144,21 @@ type serverInfo struct {
 	Version string `json:"version"`
 }
 
-func validateDiscoverResult(raw json.RawMessage) (serverInfo, error) {
+// validateDiscoverResult validates one server/discover result and returns the
+// server identity together with the validated instructions. Instructions are
+// checked once here through validInstructions; an oversized or malformed value
+// is errMessageTooLarge.
+func validateDiscoverResult(raw json.RawMessage) (serverInfo, string, error) {
 	var info serverInfo
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return info, errProtocol
-	}
 	var res discoveryResult
-	if err := json.Unmarshal(trimmed, &res); err != nil {
-		return info, errProtocol
+	if err := decodeJSONObject(raw, &res); err != nil {
+		return info, "", err
 	}
 	if res.ResultType != "complete" {
-		return info, errProtocol
+		return info, "", errProtocol
 	}
 	if len(res.SupportedVersions) == 0 {
-		return info, errProtocol
+		return info, "", errProtocol
 	}
 	found := false
 	for _, v := range res.SupportedVersions {
@@ -174,28 +168,28 @@ func validateDiscoverResult(raw json.RawMessage) (serverInfo, error) {
 		}
 	}
 	if !found {
-		return info, errUnsupportedVersion
+		return info, "", errUnsupportedVersion
 	}
 	toolsRaw, ok := res.Capabilities["tools"]
 	if !ok {
-		return info, errUnsupportedCapability
+		return info, "", errUnsupportedCapability
 	}
 	trimmedTools := bytes.TrimSpace(toolsRaw)
 	if len(trimmedTools) == 0 || trimmedTools[0] != '{' {
-		return info, errUnsupportedCapability
+		return info, "", errUnsupportedCapability
 	}
-	if len(res.Instructions) > contracts.MCPMaxInstructionsBytes || !utf8.ValidString(res.Instructions) {
-		return info, errMessageTooLarge
+	if !validInstructions(res.Instructions) {
+		return info, "", errMessageTooLarge
 	}
 	if rawInfo, ok := res.Meta["io.modelcontextprotocol/serverInfo"]; ok {
 		if err := json.Unmarshal(rawInfo, &info); err != nil {
-			return serverInfo{}, errProtocol
+			return serverInfo{}, "", errProtocol
 		}
 		if len(info.Name) > 128 || len(info.Version) > 64 {
-			return serverInfo{}, errProtocol
+			return serverInfo{}, "", errProtocol
 		}
 	}
-	return info, nil
+	return info, res.Instructions, nil
 }
 
 type rawTool struct {
@@ -211,13 +205,9 @@ type toolsListResult struct {
 }
 
 func parseToolsListPage(raw json.RawMessage) ([]contracts.MCPToolDescriptor, string, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return nil, "", errProtocol
-	}
 	var res toolsListResult
-	if err := json.Unmarshal(trimmed, &res); err != nil {
-		return nil, "", errProtocol
+	if err := decodeJSONObject(raw, &res); err != nil {
+		return nil, "", err
 	}
 	if res.ResultType != "complete" {
 		return nil, "", errProtocol
@@ -239,13 +229,9 @@ type callResult struct {
 }
 
 func parseCallResult(raw json.RawMessage) (bool, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return false, errProtocol
-	}
 	var res callResult
-	if err := json.Unmarshal(trimmed, &res); err != nil {
-		return false, errProtocol
+	if err := decodeJSONObject(raw, &res); err != nil {
+		return false, err
 	}
 	switch res.ResultType {
 	case "complete":
@@ -257,6 +243,16 @@ func parseCallResult(raw json.RawMessage) (bool, error) {
 	}
 }
 
-func trimControl(s string) string {
-	return strings.TrimSpace(s)
+// decodeJSONObject decodes raw as one JSON object into dst. An empty or
+// non-object frame, or a malformed one, is errProtocol; callers apply any size
+// bound first. Every JSON-RPC and result frame passes through this decoder.
+func decodeJSONObject(raw []byte, dst any) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return errProtocol
+	}
+	if err := json.Unmarshal(trimmed, dst); err != nil {
+		return errProtocol
+	}
+	return nil
 }

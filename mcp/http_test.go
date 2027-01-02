@@ -30,7 +30,8 @@ const httpTestSecretToken = "synthetic-http-bearer-EXAMPLE"
 // nonLoopbackOptInEnv opts in to tests that bind a non-loopback IPv4 address.
 // Such binds are visible to the OS firewall (Windows Defender Firewall may
 // prompt for the ephemeral test binary), so they are skipped by plain
-// `go test ./...` and enabled explicitly by the local gate.
+// `go test ./...` and by the default local gate; run them only for manual or
+// dedicated verification with VERA_MCP_NONLOOPBACK=1 set explicitly.
 const nonLoopbackOptInEnv = "VERA_MCP_NONLOOPBACK"
 
 func skipNonLoopbackUnlessOptIn(t *testing.T) {

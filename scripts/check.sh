@@ -5,10 +5,10 @@ export GOTOOLCHAIN=local
 export GOWORK=off
 # Non-loopback MCP HTTP/TLS tests bind a non-loopback IPv4 address, which can
 # trigger an OS firewall prompt (for example Windows Defender Firewall for
-# mcp.test.exe). They are opt-in for plain `go test ./...`; the local gate
-# opts in explicitly to keep that coverage. Never authorize the test binary
-# through the OS firewall.
-export VERA_MCP_NONLOOPBACK=1
+# mcp.test.exe). They are opt-in via VERA_MCP_NONLOOPBACK=1 for manual or
+# dedicated verification runs only; the default local gate does not set it, so
+# `go test ./...` from this script skips them with an explicit SKIP. Never
+# authorize the test binary through the OS firewall.
 # Resolve the approved Go SDK the same way scripts/check-go-modules.sh and
 # scripts/dev/tools.py do, so a bare `bash scripts/check.sh` does not depend on
 # the caller's PATH (batch m342 retro R22; #359).

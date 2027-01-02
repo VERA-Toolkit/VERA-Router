@@ -16,8 +16,8 @@ Agent 不应该直连模型供方：预算、凭据、调用事实、停止语�
 bash scripts/check.sh   # gofmt / vet / test / build（PG 腿无 DSN 时显式 skip）
 
 # 非 loopback 的 MCP HTTP/TLS 测试会绑定非 loopback IPv4（Windows 上可能触发防火墙弹窗），
-# 直接 go test ./... 默认显式 SKIP；check.sh 通过 VERA_MCP_NONLOOPBACK=1 保留该覆盖。
-# 需要单独运行时设置 VERA_MCP_NONLOOPBACK=1；不要给测试二进制做 OS 防火墙授权。
+# 直接 go test ./... 与默认 check.sh 都会显式 SKIP 这两个测试；
+# 仅在手动/专门验收时显式设置 VERA_MCP_NONLOOPBACK=1 单独运行；不要给测试二进制做 OS 防火墙授权。
 
 # 运行开发入口（loopback、显式 --dev-unauthenticated；默认 SQLite bootstrap）
 go run ./cmd/vera-router-dev --dev-unauthenticated

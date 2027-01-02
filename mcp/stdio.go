@@ -144,8 +144,8 @@ func (c *stdioClient) call(ctx context.Context, method string, params json.RawMe
 			continue
 		}
 		var env rpcResponse
-		if err := json.Unmarshal(trimmed, &env); err != nil {
-			return nil, nil, errProtocol
+		if err := decodeJSONObject(trimmed, &env); err != nil {
+			return nil, nil, err
 		}
 		if len(env.ID) == 0 || string(env.ID) == "null" {
 			// Notification: not a response to this request.
